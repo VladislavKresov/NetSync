@@ -22,6 +22,25 @@ namespace NetSync.Pipeline.Security {
 
         private static readonly byte[] TranscriptLabel = Encoding.ASCII.GetBytes("NetSync/4 handshake");
         private static readonly byte[] SessionInfo = Encoding.ASCII.GetBytes("NetSync/4 session");
+        private static readonly byte[] BindingInfo = Encoding.ASCII.GetBytes("NetSync/4 binding");
+
+        /// <summary>Size of <see cref="Binding"/>.</summary>
+        public const int BindingSize = 32;
+
+        public static byte[] TranscriptHash(ReadOnlySpan<byte> transcript) {
+            using var sha = SHA256.Create();
+            return sha.ComputeHash(transcript.ToArray());
+        }
+
+        /// <summary>
+        /// A value both ends of this session — and only they — share: equal on both sides
+        /// exactly when no man-in-the-middle stands between them (he would have two sessions
+        /// with two different secrets). Compared by the users (a short code) it authenticates a
+        /// pairing without any pre-shared key or pinned identity.
+        /// binding = HKDF-SHA256(ikm = session secret, salt = SHA-256(transcript), info = "NetSync/4 binding")
+        /// </summary>
+        public static byte[] Binding(ReadOnlySpan<byte> secret, ReadOnlySpan<byte> transcriptHash) =>
+            Hkdf.DeriveKey(secret, transcriptHash, BindingInfo, BindingSize);
 
         /// <summary>Everything both sides agreed on, in one canonical byte string.</summary>
         public static byte[] Transcript(long token, uint configHash, byte keyExchange, byte offeredSuites, ulong appId, ushort appVersion,

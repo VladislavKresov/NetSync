@@ -28,6 +28,23 @@ namespace NetSync.Peers {
         internal readonly LinkSecurity?[] Security = new LinkSecurity?[2];
         /// <summary>The client's ECDH key from its first Hello: later Hellos must carry the same.</summary>
         internal byte[]? ClientPublicKey;
+        internal byte[]? ServerEphemeral;  // kept until the Join's identity proof is checked (feature bit 3)
+        internal byte[]? TranscriptHash;
+        internal byte[]? ClientIdentity;
+        internal byte[]? Binding;
+
+        /// <summary>
+        /// The client's long-term public key (<see cref="EncryptionConfig.ClientIdentity"/>), proven
+        /// during the handshake; empty when the client presented none.
+        /// </summary>
+        public ReadOnlyMemory<byte> ClientIdentityKey => ClientIdentity ?? ReadOnlyMemory<byte>.Empty;
+
+        /// <summary>
+        /// 32 bytes both ends of this session share — equal on the client's
+        /// <see cref="NetClient.SessionBinding"/> exactly when nobody sits in between. Show
+        /// <see cref="PairingCode.FromBinding"/> on both screens to pair without a key. Empty without a key exchange.
+        /// </summary>
+        public ReadOnlyMemory<byte> SessionBinding => Binding ?? ReadOnlyMemory<byte>.Empty;
         /// <summary>Identical on every link, so built once (the identity signature is costly).</summary>
         internal byte[] WelcomeMessage = Array.Empty<byte>();
         internal int JoinState;

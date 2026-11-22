@@ -163,8 +163,21 @@ namespace NetSync.Peers {
             await session.Joined.Task.ConfigureAwait(false); // propagate a refusal
         }
 
-        private static byte[] BuildJoin(Session session) {
+        private byte[] BuildJoin(Session session) {
             var data = session.ConnectData;
+            if (session.Crypto != null && (session.Features & PeerProtocol.FeatureClientIdentity) != 0) {
+                // [keyLength:1][identity public key][proof:32] before the connect data — encrypted below.
+                var identity = session.IdentityProof != null ? _config.Encryption.ClientIdentity : null;
+                int blockLength = identity == null ? 1 : 1 + identity.PublicKey.Length + ClientIdentityProof.Size;
+                var withIdentity = new byte[blockLength + data.Length];
+                if (identity != null) {
+                    withIdentity[0] = (byte)identity.PublicKey.Length;
+                    identity.PublicKey.CopyTo(withIdentity, 1);
+                    session.IdentityProof!.CopyTo(withIdentity, 1 + identity.PublicKey.Length);
+                }
+                data.CopyTo(withIdentity, blockLength);
+                data = withIdentity;
+            }
             if (session.Crypto == null) {
                 var plain = new byte[1 + data.Length];
                 plain[0] = PeerProtocol.MsgJoin;
@@ -366,11 +379,25 @@ namespace NetSync.Peers {
                                                           _config.AppProtocolVersion, PeerProtocol.LocalFeatures, session.ClientPublicKey,
                                                           welcome.Suite, welcome.Features, welcome.PublicKey, presented ?? Array.Empty<byte>());
                 var secret = HandshakeKeys.SessionSecret(transcript, ephemeralShared, identityShared, presharedKey);
+                var transcriptHash = HandshakeKeys.TranscriptHash(transcript);
                 try {
                     session.Crypto = ConnectionCrypto.FromSecret(secret, welcome.Suite, isClient: true);
+                    session.Binding = HandshakeKeys.Binding(secret, transcriptHash);
                 }
                 finally {
                     Array.Clear(secret, 0, secret.Length);
+                }
+                if ((welcome.Features & PeerProtocol.FeatureClientIdentity) != 0 && _config.Encryption.ClientIdentity is { } clientIdentity) {
+                    var shared = new byte[X25519.KeySize];
+                    try {
+                        if (!clientIdentity.TrySharedSecret(welcome.PublicKey, shared)) {
+                            return new ConnectionRejectedException(ConnectionRejection.Encryption, "the server's key is unusable");
+                        }
+                        session.IdentityProof = ClientIdentityProof.Compute(shared, transcriptHash, clientIdentity.PublicKey);
+                    }
+                    finally {
+                        Array.Clear(shared, 0, shared.Length);
+                    }
                 }
             }
             catch (Exception ex) when (ex is CryptographicException || ex is ArgumentException) {

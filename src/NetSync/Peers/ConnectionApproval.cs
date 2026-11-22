@@ -18,6 +18,12 @@ namespace NetSync.Peers {
         /// </summary>
         public ReadOnlyMemory<byte> ConnectData { get; }
 
+        /// <summary>
+        /// The client's long-term public key, proven in the handshake; empty when it presented
+        /// none. Decide by it (an allow list, an account lookup) — it can't be forged.
+        /// </summary>
+        public ReadOnlyMemory<byte> ClientIdentityKey => Connection.ClientIdentityKey;
+
         /// <summary>Address of the client's first link.</summary>
         public IPEndPoint? RemoteEndPoint =>
             Connection.GetEndPoint(TransportType.Tcp) ?? Connection.GetEndPoint(TransportType.Udp);

@@ -205,11 +205,17 @@ namespace NetSync.Peers {
                                                               hello.AppVersion, hello.Features, clientPublicKey, suite, features,
                                                               serverPublicKey, identityKey ?? Array.Empty<byte>());
                     var secret = HandshakeKeys.SessionSecret(transcript, ephemeralShared, identityShared, presharedKey);
+                    var transcriptHash = HandshakeKeys.TranscriptHash(transcript);
                     try {
                         connection.Crypto = ConnectionCrypto.FromSecret(secret, suite, isClient: false);
+                        connection.Binding = HandshakeKeys.Binding(secret, transcriptHash);
                     }
                     finally {
                         Array.Clear(secret, 0, secret.Length);
+                    }
+                    if ((features & PeerProtocol.FeatureClientIdentity) != 0) {
+                        connection.ServerEphemeral = (byte[])ephemeral.Clone(); // for the identity proof in the Join
+                        connection.TranscriptHash = transcriptHash;
                     }
                     connection.ClientPublicKey = clientPublicKey;
                 }
@@ -272,7 +278,7 @@ namespace NetSync.Peers {
             var body = new ReadOnlySpan<byte>(buffer, offset + 1, count - 1);
             byte[] connectData;
             if (connection.Crypto != null) {
-                if (body.Length > PeerProtocol.MaxConnectDataSize + connection.Crypto.MaxOverhead) {
+                if (body.Length > PeerProtocol.MaxConnectDataSize + IdentityBlockMax + connection.Crypto.MaxOverhead) {
                     RejectJoin(connection, type, "connect data too large");
                     return;
                 }
@@ -283,10 +289,19 @@ namespace NetSync.Peers {
                         RejectJoin(connection, type, "connect data could not be decrypted");
                         return;
                     }
-                    connectData = plain.AsSpan(0, length).ToArray();
+                    var decrypted = plain.AsSpan(0, length);
+                    if ((connection.Features & PeerProtocol.FeatureClientIdentity) != 0) {
+                        string? refusal = ReadClientIdentity(connection, ref decrypted);
+                        if (refusal != null) {
+                            RejectJoin(connection, type, refusal);
+                            return;
+                        }
+                    }
+                    connectData = decrypted.ToArray();
                 }
                 finally {
                     Pooled.Return(plain);
+                    ClearServerEphemeral(connection);
                 }
             }
             else {
@@ -296,7 +311,77 @@ namespace NetSync.Peers {
                 }
                 connectData = body.ToArray();
             }
+            if (_config.Encryption.TrustedClientKeys.Count > 0 && !IsTrustedClient(connection.ClientIdentity)) {
+                RejectJoin(connection, type, connection.ClientIdentity == null
+                    ? ((connection.Features & PeerProtocol.FeatureClientIdentity) == 0
+                        ? "this server requires a client identity; update the client"
+                        : "this server requires a client identity (NetConfig.Encryption.ClientIdentity)")
+                    : $"client identity {NetIdentity.GetFingerprint(connection.ClientIdentity)} is not trusted");
+                return;
+            }
             _ = ApproveAsync(connection, type, connectData);
+        }
+
+        /// <summary>[keyLength:1][key][proof:32] — the longest identity block a Join may start with.</summary>
+        private const int IdentityBlockMax = 1 + NetIdentity.PublicKeySize + ClientIdentityProof.Size;
+
+        /// <summary>
+        /// Reads and verifies the Join's identity block (feature bit 3), leaving the connect data
+        /// in <paramref name="body"/>. Null = fine (with or without an identity), otherwise why the
+        /// Join is refused.
+        /// </summary>
+        private static string? ReadClientIdentity(NetConnection connection, ref Span<byte> body) {
+            if (body.Length < 1) {
+                return "malformed join";
+            }
+            int keyLength = body[0];
+            if (keyLength == 0) {
+                body = body.Slice(1);
+                return null;
+            }
+            if (keyLength != NetIdentity.PublicKeySize || body.Length < 1 + keyLength + ClientIdentityProof.Size) {
+                return "malformed client identity";
+            }
+            var key = body.Slice(1, keyLength).ToArray();
+            var proof = body.Slice(1 + keyLength, ClientIdentityProof.Size);
+            var ephemeral = connection.ServerEphemeral;
+            var transcriptHash = connection.TranscriptHash;
+            if (ephemeral == null || transcriptHash == null) {
+                return "client identity proof can't be checked";
+            }
+            var shared = new byte[X25519.KeySize];
+            try {
+                if (!X25519.TrySharedSecret(ephemeral, key, shared) ||
+                    !ClientIdentityProof.Verify(shared, transcriptHash, key, proof)) {
+                    return "client identity proof failed";
+                }
+            }
+            finally {
+                Array.Clear(shared, 0, shared.Length);
+            }
+            connection.ClientIdentity = key;
+            body = body.Slice(1 + keyLength + ClientIdentityProof.Size);
+            return null;
+        }
+
+        private static void ClearServerEphemeral(NetConnection connection) {
+            var ephemeral = connection.ServerEphemeral;
+            if (ephemeral != null) {
+                Array.Clear(ephemeral, 0, ephemeral.Length);
+                connection.ServerEphemeral = null;
+            }
+        }
+
+        private bool IsTrustedClient(byte[]? key) {
+            if (key == null) {
+                return false;
+            }
+            foreach (var trusted in _config.Encryption.TrustedClientKeys) {
+                if (trusted.AsSpan().SequenceEqual(key)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private async Task ApproveAsync(NetConnection connection, TransportType type, byte[] connectData) {

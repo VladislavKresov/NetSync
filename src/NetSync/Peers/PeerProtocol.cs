@@ -82,8 +82,15 @@ namespace NetSync.Peers {
         /// </summary>
         public const uint FeatureLiveDegrade = 1u << 2;
 
+        /// <summary>
+        /// Bit 3: on a keyed connection the client's Join starts with its identity block —
+        /// [keyLength:1][identity public key][proof:32] (length 0: no identity) — before the
+        /// connect data, inside the encrypted body (see ClientIdentityProof).
+        /// </summary>
+        public const uint FeatureClientIdentity = 1u << 3;
+
         /// <summary>Feature bits this build understands.</summary>
-        public const uint LocalFeatures = FeatureLiveDegrade;
+        public const uint LocalFeatures = FeatureLiveDegrade | FeatureClientIdentity;
 
         public const byte ByeGraceful = 0;   // client leaving / server shutting down
         public const byte ByeKicked = 1;     // server removed this client on purpose

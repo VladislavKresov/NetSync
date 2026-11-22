@@ -57,6 +57,8 @@ namespace NetSync.Peers {
             public int Degraded;    // UDP given up: UDP channels ride the TCP link
             public bool UdpUnavailable; // the UDP link couldn't even be created/connected (browser, no sockets)
             public uint Features;       // agreed in the handshake (PeerProtocol.Feature*)
+            public byte[]? Binding;      // shared with the server only (HandshakeKeys.Binding)
+            public byte[]? IdentityProof; // our ClientIdentity's proof for the Join (feature bit 3)
             public readonly UdpHandover Handover = new UdpHandover();
             public readonly TrafficCounters Traffic = new TrafficCounters();
             public readonly ClockSync Clock = new ClockSync();
@@ -116,6 +118,14 @@ namespace NetSync.Peers {
         /// value, or pin it in <see cref="EncryptionConfig.TrustedServerKeys"/>.
         /// </summary>
         public byte[]? ServerIdentityKey => _session?.ServerIdentityKey;
+
+        /// <summary>
+        /// 32 bytes this client and the server share for the current session — equal on the
+        /// server's <see cref="NetConnection.SessionBinding"/> exactly when nobody sits in
+        /// between. Show <see cref="PairingCode.FromBinding"/> on both screens to pair two
+        /// devices without a key or pinned identity. Empty when not connected or without a key exchange.
+        /// </summary>
+        public ReadOnlyMemory<byte> SessionBinding => _session?.Binding ?? ReadOnlyMemory<byte>.Empty;
 
         /// <summary>
         /// The server's clock (<see cref="NetServer.TimeMs"/>) as estimated right now — a shared

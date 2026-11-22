@@ -62,9 +62,10 @@ namespace NetSync {
         public byte[]? PresharedKey { get; set; }
 
         /// <summary>
-        /// Server only, <see cref="KeyExchangeMode.Ecdh"/>: the server's long-term key. It signs
-        /// every handshake so clients can verify they talk to this server and not to a
-        /// man-in-the-middle.
+        /// Server only, <see cref="KeyExchangeMode.Ecdh"/>: the server's long-term key. Every
+        /// handshake mixes it into the session keys, so only its holder completes them: clients
+        /// that pin it (<see cref="TrustedServerKeys"/>) know they talk to this server and not
+        /// to a man-in-the-middle.
         /// </summary>
         public NetIdentity? ServerIdentity { get; set; }
 
@@ -74,6 +75,22 @@ namespace NetSync {
         /// server proves it holds one of them. Several keys allow rotation.
         /// </summary>
         public List<byte[]> TrustedServerKeys { get; } = new List<byte[]>();
+
+        /// <summary>
+        /// Client only, any keyed mode: this client's long-term key. The client proves it holds
+        /// it during the handshake (inside the encrypted Join, invisible to observers); the server
+        /// sees the public key in <see cref="Peers.ConnectionRequest.ClientIdentityKey"/> and
+        /// <see cref="Peers.NetConnection.ClientIdentityKey"/>. Mutual authentication without
+        /// passwords: pin it in <see cref="TrustedClientKeys"/> or decide in the approver.
+        /// </summary>
+        public NetIdentity? ClientIdentity { get; set; }
+
+        /// <summary>
+        /// Server only: public keys of clients allowed to connect. When non-empty, a client must
+        /// prove it holds one of them (<see cref="ClientIdentity"/>), or it is refused. Empty =
+        /// any client; the approver can still look at <see cref="Peers.ConnectionRequest.ClientIdentityKey"/>.
+        /// </summary>
+        public List<byte[]> TrustedClientKeys { get; } = new List<byte[]>();
     }
 
     /// <summary>
@@ -354,6 +371,10 @@ namespace NetSync {
                     anyEncrypted = true;
                     break;
                 }
+            }
+            if ((Encryption.ClientIdentity != null || Encryption.TrustedClientKeys.Count > 0) && Encryption.Mode == KeyExchangeMode.None) {
+                throw new InvalidOperationException(
+                    "Client identities need a key exchange: set NetConfig.Encryption.Mode to PresharedKey or Ecdh.");
             }
             if (anyEncrypted && Encryption.Mode == KeyExchangeMode.None) {
                 throw new InvalidOperationException(
