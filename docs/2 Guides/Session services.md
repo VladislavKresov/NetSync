@@ -32,7 +32,7 @@ listener.ServerDiscovered += found => Console.WriteLine($"{found.EndPoint}: {Enc
 listener.Start();
 ```
 
-Broadcast from every LAN interface every 2 s (falls back to an OS-chosen interface when none is recognised). [LanServerBroadcaster](../Code/Discovery/LanServerBroadcaster.md), [LanServerListener](../Code/Discovery/LanServerListener.md), [DiscoveryMessage](../Code/Discovery/DiscoveryMessage.md).
+Announced every 2 s from every active IPv4 interface — physical and virtual alike (Hamachi, Radmin VPN, ZeroTier, WireGuard) — to the interface's own subnet broadcast (e.g. `25.255.255.255` on Hamachi's /8, `26.255.255.255` on Radmin's) and to `255.255.255.255`. The subnet broadcast matters on Windows, which sends `255.255.255.255` out of one preferred interface only. `broadcaster.LocalAddresses.Add(…)` limits the interfaces (only the VPN, only the LAN); `broadcaster.ExtraTargets.Add(…)` adds destinations of your own (a known host's address). Falls back to an OS-chosen interface when the platform hides the interface list. [LanServerBroadcaster](../Code/Discovery/LanServerBroadcaster.md), [LanServerListener](../Code/Discovery/LanServerListener.md), [DiscoveryMessage](../Code/Discovery/DiscoveryMessage.md).
 
 ## Path MTU
 

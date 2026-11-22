@@ -9,6 +9,10 @@ Wire protocol v4 (compatible with 2.0.0-rc.5 – rc.8; client identities need bo
 ### Added
 - Client identities — mutual authentication without passwords: `EncryptionConfig.ClientIdentity` on the client; on the server `EncryptionConfig.TrustedClientKeys` (an allow list) or `ConnectionRequest.ClientIdentityKey` in the approver, and `NetConnection.ClientIdentityKey` for the session. The client proves its key inside the encrypted Join (feature bit 3): observers can't see which client connects, and a proof can't be replayed or forwarded.
 - Session binding for pairing by code: `NetClient.SessionBinding` and `NetConnection.SessionBinding` hold a value both ends share only when nobody sits in between; `PairingCode.FromBinding` turns it into digits for people to compare.
+- `LanServerBroadcaster.LocalAddresses` (announce only from these interfaces) and `LanServerBroadcaster.ExtraTargets` (additional destinations).
+
+### Changed
+- LAN discovery works over virtual networks (Hamachi, Radmin VPN, ZeroTier, WireGuard): announcements go out of every active IPv4 interface whatever its type — virtual adapters used to be skipped — and to each interface's own subnet broadcast besides `255.255.255.255`, which Windows sends out of one preferred interface only.
 
 ## 2.0.0-rc.8 — 2026-11-22
 
