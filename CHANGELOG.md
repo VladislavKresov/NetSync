@@ -2,6 +2,14 @@
 
 Versions follow [Semantic Versioning](https://semver.org). The wire protocol has its own version, noted for each release: peers must speak the same one.
 
+## 2.0.0-rc.9 — unreleased
+
+Wire protocol v4 (compatible with 2.0.0-rc.5 – rc.8; client identities need both sides on rc.9).
+
+### Added
+- Client identities — mutual authentication without passwords: `EncryptionConfig.ClientIdentity` on the client; on the server `EncryptionConfig.TrustedClientKeys` (an allow list) or `ConnectionRequest.ClientIdentityKey` in the approver, and `NetConnection.ClientIdentityKey` for the session. The client proves its key inside the encrypted Join (feature bit 3): observers can't see which client connects, and a proof can't be replayed or forwarded.
+- Session binding for pairing by code: `NetClient.SessionBinding` and `NetConnection.SessionBinding` hold a value both ends share only when nobody sits in between; `PairingCode.FromBinding` turns it into digits for people to compare.
+
 ## 2.0.0-rc.8 — 2026-11-22
 
 Wire protocol v4 (compatible with 2.0.0-rc.5 – rc.7; only the sender's behaviour changed).

@@ -63,6 +63,7 @@ Feature bits:
 |---|---|---|
 | 0 | Reserved: a connection id in the datagram envelope, for clients whose address changes. | — |
 | 1 | Reserved: an extended reliability format (larger window, acknowledgements carried with data). | — |
+| 3 | Client identity: on a keyed connection the Join's encrypted body starts with `[keyLength:1][identity public key][proof:32]` (length 0 = no identity) before the connect data — see [Client identity](#client-identity). | 2.0.0-rc.9 |
 | 2 | Losing UDP mid-session moves the UDP channels to the stream link instead of closing. Either side sends Degrade over the stream link; both move their reliability layer there, resend what is unacknowledged and only then send newer messages of those channels as plain Data. | 2.0.0-rc.6 |
 
 ## Session keys
@@ -82,6 +83,23 @@ What authenticates the exchange is part of the key material itself: only a holde
 `transcript = "NetSync/4 handshake" ‖ token ‖ configHash ‖ keyExchange ‖ offeredSuites ‖ appId ‖ appVersion ‖ offeredFeatures ‖ len ‖ clientKey ‖ chosenSuite ‖ agreedFeatures ‖ len ‖ serverKey ‖ len ‖ identityKey` — every negotiated value, so none can be altered in transit without the two sides ending up with different keys. Per-direction keys are then derived from `secret` ([Keys and envelope](Keys%20and%20envelope.md)).
 
 The key exchange is the library's own code ([X25519](../Code/Pipeline/Security/X25519.md), checked against RFC 7748), so it behaves the same on every runtime, Unity included.
+
+## Client identity
+
+With feature bit 3 a client can prove a long-term X25519 key of its own (`EncryptionConfig.ClientIdentity`) — mutual authentication without passwords. The proof travels inside the Join, which is already encrypted with the session keys, so observers never see which client connects:
+
+```
+key   = HKDF-SHA256(salt = SHA-256(transcript),
+                    ikm  = X25519(client identity, server ephemeral),
+                    info = "NetSync/4 client identity", 32 bytes)
+proof = HMAC-SHA256(key, "NetSync/4 client proof" ‖ client identity public key)
+```
+
+The server computes the same shared secret from its ephemeral private key (kept until the Join arrives) and the presented public key. The server's ephemeral key is new in every session and the transcript binds the proof to this handshake: a proof can't be replayed, and a man-in-the-middle can't forward one (it was made for the ephemeral key he showed the client). A server with `TrustedClientKeys` refuses a Join without a trusted identity; otherwise the key reaches the approver as `ConnectionRequest.ClientIdentityKey`. Without bit 3 the Join carries no identity block.
+
+## Session binding
+
+`binding = HKDF-SHA256(salt = SHA-256(transcript), ikm = secret, info = "NetSync/4 binding", 32 bytes)` — exported as `NetClient.SessionBinding` / `NetConnection.SessionBinding`, never sent. Both ends hold the same value exactly when nobody sits in between: a man-in-the-middle would hold two sessions with two secrets he can't choose. `PairingCode.FromBinding` turns it into digits for people to compare when pairing devices with no pre-shared key or pinned identity (one guess for an attacker: 1 in a million with 6 digits). Wire format unchanged.
 
 ## UDP-only server: cookie first
 
