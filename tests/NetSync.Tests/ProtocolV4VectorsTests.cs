@@ -75,6 +75,27 @@ namespace NetSync.Tests {
         }
 
         [Fact]
+        public void Client_Identity_Proof_And_Session_Binding() {
+            var clientIdentityPrivate = Enumerable.Repeat((byte)0x66, 32).ToArray();
+            var clientIdentityPublic = Public(clientIdentityPrivate);
+            Assert.Equal("219e4d800da968d2a5fcb009c784f4746c7138edb9ee4844b739e830b05cf424", ToHex(clientIdentityPublic));
+
+            var identityPublic = Public(IdentityPrivate);
+            var transcript = HandshakeKeys.Transcript(Token, ConfigHash, (byte)KeyExchangeMode.Ecdh, 3, AppId, AppVersion, 0, Public(ClientPrivate),
+                                                      CipherSuite.AesCbcHmacSha256, 0, Public(ServerPrivate), identityPublic);
+            var transcriptHash = HandshakeKeys.TranscriptHash(transcript);
+
+            // The client proves with its identity key and the server's ephemeral public key; the
+            // server checks with its ephemeral private key and the identity public key.
+            var proof = ClientIdentityProof.Compute(Shared(clientIdentityPrivate, Public(ServerPrivate)), transcriptHash, clientIdentityPublic);
+            Assert.Equal("3716f60359c1040b70a5fbb3fe9fe27fc1c6a55033cd05304feaf91403b3832e", ToHex(proof));
+            Assert.True(ClientIdentityProof.Verify(Shared(ServerPrivate, clientIdentityPublic), transcriptHash, clientIdentityPublic, proof));
+
+            var secret = Hex("d9bf75ad5d1673abbce8a7846dc6d4748f11ea76104428f6b056e7fca36500e5");
+            Assert.Equal("e062bc80bb48ae7223e2b435d4eedbb387fc82924d56228828306d1cf11d8d95", ToHex(HandshakeKeys.Binding(secret, transcriptHash)));
+        }
+
+        [Fact]
         public void Session_Secret_With_A_Preshared_Key() {
             var transcript = HandshakeKeys.Transcript(Token, ConfigHash, (byte)KeyExchangeMode.PresharedKey, 3, AppId, AppVersion, 0,
                                                       Public(ClientPrivate), CipherSuite.AesCbcHmacSha256, 0, Public(ServerPrivate),

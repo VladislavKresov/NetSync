@@ -79,3 +79,12 @@ inner = bytes([0x10, 0x02]) + b"hello"
 counter = (1).to_bytes(8, "big")
 tag = hmac.new(auth_c2s, bytes([1]) + counter + inner, hashlib.sha256).digest()[:16]
 print("envelope", (bytes([0x40]) + counter + tag + inner).hex())
+
+# Feature bit 3: the client identity proof (inside the encrypted Join) and the session binding.
+cid_priv = bytes([0x66]) * 32
+cid_pub = x25519(cid_priv, base)
+tr_hash = hashlib.sha256(transcript(2, id_pub)).digest()
+proof_key = hkdf(x25519(cid_priv, s_pub), tr_hash, b"NetSync/4 client identity", 32)
+print("client-identity-public", cid_pub.hex())
+print("client-identity-proof", hmac.new(proof_key, b"NetSync/4 client proof" + cid_pub, hashlib.sha256).digest().hex())
+print("session-binding", hkdf(session, tr_hash, b"NetSync/4 binding", 32).hex())
