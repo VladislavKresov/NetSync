@@ -23,6 +23,6 @@ tags: [project]
 | 2026-10-16 | UDP batching without delay, corked receive thread, collapsed acks; linger rejected | [UDP batching](../3%20Internals/UDP%20batching.md) |
 | 2026-10-16 | NetClient/NetServer split into partial files by concern; shared accept loop, cancellable connects, shared delivery helpers | final review — [Repository and projects](../1%20Overview/Repository%20and%20projects.md) |
 | 2026-10-17 | Documentation vault in `docs/`, code notes and dependency diagrams generated from the source | this vault — [Home](../README.md) |
-| 2026-11-17 | Protocol v4 is the stable wire contract: one last break before 1.0, then only negotiated extensions (feature bits, extension block, suite mask) | [Handshake v4](../3%20Internals/Handshake%20v4.md) |
+| 2026-11-17 | Protocol v4 is the stable wire contract: one last break before 2.0.0, then only negotiated extensions (feature bits, extension block, suite mask) | [Handshake v4](../3%20Internals/Handshake%20v4.md) |
 | 2026-11-17 | The key exchange is the library's own X25519 for every keyed mode — nothing in the contract depends on what a runtime's class library offers; identities are proven through the exchange, no signatures | Unity has no P-256 — [Keys and envelope](../3%20Internals/Keys%20and%20envelope.md) |
 | 2026-11-17 | The relay protocol has its own version and an optional access key for hosts | a relay outlives the applications using it — [Relay and NAT traversal](../2%20Guides/Relay%20and%20NAT%20traversal.md) |
