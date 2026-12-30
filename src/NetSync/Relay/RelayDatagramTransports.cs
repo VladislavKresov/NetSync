@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,6 +25,7 @@ namespace NetSync.Relay {
     internal sealed class RelayDatagramClientTransport : ITransport, IPooledReceiveTransport {
         private const int RegisterRetryMs = 200;
         private const int RegisterTimeoutMs = 5000;
+        private const int RegisterRefreshMs = 5000;
         private const int PunchIntervalMs = 100;
         private const int PunchDurationMs = 3000;
         private const int PunchRetryMs = 5000;
@@ -118,7 +120,7 @@ namespace NetSync.Relay {
             if (_room.AllowDirect && connection.Host != null) {
                 StartPunching(connection);
             }
-            _ = Task.Run(() => PingLoopAsync(connection));
+            _ = Task.Run(() => PingLoopAsync(connection, register));
             Connected?.Invoke();
         }
 
@@ -192,7 +194,7 @@ namespace NetSync.Relay {
                     if (source.Equals(connection.Relay)) {
                         HandleFromRelay(connection, buffer, received);
                     }
-                    else if (connection.Host != null && DualStack.Normalize(source).Equals(connection.Host)) {
+                    else if (_room.AllowDirect && connection.Host != null && DualStack.Normalize(source).Equals(connection.Host)) {
                         HandleFromHost(connection, buffer, received);
                     }
                     // anything else: not ours
@@ -270,16 +272,22 @@ namespace NetSync.Relay {
             }
         }
 
-        private async Task PingLoopAsync(Connection connection) {
+        private async Task PingLoopAsync(Connection connection, byte[] register) {
             var ct = connection.Cts.Token;
+            long lastRegister = NetTime.NowMs;
             try {
                 while (!ct.IsCancellationRequested) {
-                    SendPing(connection);
                     long now = NetTime.NowMs;
-                    if (connection.Silence.IsDead(Volatile.Read(ref connection.LastPongAtMs), now, _settings)) {
-                        connection.Metrics.IncrementPingTimeouts();
-                        CloseConnection(connection, DisconnectReason.Timeout);
-                        return;
+                    if (connection.IsDirect && now - lastRegister >= RegisterRefreshMs) {
+                        // Direct packets bypass the relay. Refresh the same registration before
+                        // its 60 s idle expiry so fallback can still use our client id.
+                        try {
+                            connection.Socket.SendTo(register, 0, register.Length, connection.Relay);
+                        }
+                        catch (SocketException ex) {
+                            _logger.Debug($"Relay UDP registration refresh: {ex.Message}");
+                        }
+                        lastRegister = now;
                     }
                     // A direct path that went quiet (NAT mapping expired): back to the relay, punch again.
                     if (connection.IsDirect && now - Volatile.Read(ref connection.LastDirectMs) > 3L * _settings.PingIntervalMs + 500) {
@@ -291,6 +299,12 @@ namespace NetSync.Relay {
                     if (!connection.IsDirect && _room.AllowDirect && connection.Host != null &&
                         now - Volatile.Read(ref connection.LastPunchMs) > PunchRetryMs) {
                         StartPunching(connection);
+                    }
+                    SendPing(connection);
+                    if (connection.Silence.IsDead(Volatile.Read(ref connection.LastPongAtMs), now, _settings)) {
+                        connection.Metrics.IncrementPingTimeouts();
+                        CloseConnection(connection, DisconnectReason.Timeout);
+                        return;
                     }
                     await Task.Delay(_settings.PingIntervalMs, ct).ConfigureAwait(false);
                 }
@@ -354,7 +368,6 @@ namespace NetSync.Relay {
         private readonly TransportSettings _settings;
         private readonly INetLogger _logger;
         private readonly ConcurrentDictionary<uint, ClientRecord> _clients = new ConcurrentDictionary<uint, ClientRecord>();
-        private readonly TaskCompletionSource<bool> _registered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Action<RelayHostSession> _onSessionRestored;
         private IDatagramSocket? _socket;
         private IPEndPoint? _relay;
@@ -417,17 +430,19 @@ namespace NetSync.Relay {
                 _cts = new CancellationTokenSource();
                 var socket = _socket;
                 var token = _cts.Token;
-                new Thread(() => ReceiveLoop(socket, token)) { IsBackground = true, Name = "NetSync relay host UDP" }.Start();
+                // A restart uses a fresh socket and must wait for its own registration.
+                var registered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                new Thread(() => ReceiveLoop(socket, registered, token)) { IsBackground = true, Name = "NetSync relay host UDP" }.Start();
 
                 var register = BuildRegister(_session);
                 Volatile.Write(ref _register, register);
                 long deadline = NetTime.NowMs + 5000;
-                while (!_registered.Task.IsCompleted) {
+                while (!registered.Task.IsCompleted) {
                     if (NetTime.NowMs > deadline) {
                         throw new TimeoutException($"Relay {_relay} did not confirm the UDP side of room '{_room.RoomId}'");
                     }
                     socket.SendTo(register, 0, register.Length, _relay);
-                    await Task.WhenAny(_registered.Task, Task.Delay(200, ct)).ConfigureAwait(false);
+                    await Task.WhenAny(registered.Task, Task.Delay(200, ct)).ConfigureAwait(false);
                     ct.ThrowIfCancellationRequested();
                 }
                 _room.HostSessionRestored += _onSessionRestored;
@@ -472,7 +487,7 @@ namespace NetSync.Relay {
             catch (ObjectDisposedException) { }
         }
 
-        private void ReceiveLoop(IDatagramSocket socket, CancellationToken ct) {
+        private void ReceiveLoop(IDatagramSocket socket, TaskCompletionSource<bool> registered, CancellationToken ct) {
             var buffer = new byte[UdpSockets.ReceiveBufferSize];
             try {
                 while (!ct.IsCancellationRequested) {
@@ -482,7 +497,7 @@ namespace NetSync.Relay {
                     }
                     try {
                         if (source.Equals(_relay)) {
-                            HandleFromRelay(buffer, received);
+                            HandleFromRelay(buffer, received, registered);
                         }
                         else {
                             HandleDirect(socket, buffer, received, DualStack.Normalize(source));
@@ -498,10 +513,10 @@ namespace NetSync.Relay {
             }
         }
 
-        private void HandleFromRelay(byte[] buffer, int received) {
+        private void HandleFromRelay(byte[] buffer, int received, TaskCompletionSource<bool> registered) {
             switch (buffer[0]) {
                 case RelayProtocol.HostRegistered:
-                    _registered.TrySetResult(true);
+                    registered.TrySetResult(true);
                     break;
 
                 case RelayProtocol.Introduce:
@@ -529,18 +544,18 @@ namespace NetSync.Relay {
             if (RelayProtocol.TryReadEndPoint(buffer.AsSpan(5 + RelayProtocol.NonceSize, received - 5 - RelayProtocol.NonceSize), out var endPoint, out _)) {
                 record.PublicEndPoint = endPoint;
             }
-            if (_room.AllowDirect && record.PublicEndPoint != null) {
+            if (_room.AllowDirect && record.Direct == null && record.PublicEndPoint != null) {
                 StartPunching(record);
             }
         }
 
         /// <summary>Straight from a client: a punch or data, proven by the nonce the relay introduced.</summary>
         private void HandleDirect(IDatagramSocket socket, byte[] buffer, int received, IPEndPoint source) {
-            if (IgnorePunches || received < 1 + 4 + RelayProtocol.NonceSize ||
+            if (!_room.AllowDirect || IgnorePunches || received < 1 + 4 + RelayProtocol.NonceSize ||
                 (buffer[0] != RelayProtocol.Punch && buffer[0] != RelayProtocol.DirectData)) {
                 return;
             }
-            if (!_clients.TryGetValue(BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(1)), out var record) || record.Nonce == null ||
+            if (!_clients.TryGetValue(BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(1)), out var record) || record.PublicEndPoint == null || record.Nonce == null ||
                 !Pipeline.Security.ConnectionCrypto.FixedTimeEquals(buffer.AsSpan(5, RelayProtocol.NonceSize), record.Nonce)) {
                 return;
             }

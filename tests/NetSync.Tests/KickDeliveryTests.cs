@@ -9,6 +9,33 @@ using Xunit;
 
 namespace NetSync.Tests {
     public class KickDeliveryTests {
+        [Fact]
+        public async Task Close_Timeout_Includes_Waiting_For_Space_To_Queue_The_Notice() {
+            var network = new InMemoryNetwork();
+            var datagrams = new InMemoryNetwork();
+            var config = Config();
+            config.TransportFactories[TransportType.Tcp] = network.Factory;
+            config.Channels[1] = new ChannelConfig(TransportType.Udp);
+            config.TransportFactories[TransportType.Udp] = datagrams.Factory;
+            config.CloseFlushTimeoutMs = 100;
+            using var server = new NetServer(config);
+            using var client = new NetClient(config);
+            int port = await server.StartAsync(0);
+            await client.ConnectAsync(new IPEndPoint(IPAddress.Loopback, port));
+            var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            network.ServerSendOverride = _ => new ValueTask(pending.Task); // ignores cancellation
+            bool notified = false;
+            datagrams.ServerSendOverride = ct => { notified = !ct.IsCancellationRequested; return default; };
+            try {
+                await server.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(notified);
+                Assert.Equal(0, server.ConnectionCount);
+            }
+            finally {
+                pending.TrySetResult(true);
+            }
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]

@@ -83,6 +83,11 @@ namespace NetSync.Sending {
         }
 
         private readonly Queue<Job>[] _queues;
+        // Serialize whole messages within a priority, including fragments enqueued after a wait.
+        // Control packets use TryEnqueue directly and never wait for a data message.
+        private readonly SemaphoreSlim?[] _messageGates = new SemaphoreSlim?[4];
+        public SemaphoreSlim MessageGate(SendPriority priority) =>
+            LazyInitializer.EnsureInitialized(ref _messageGates[(int)priority], static () => new SemaphoreSlim(1, 1))!;
         private readonly object _lock = new object();
         private readonly AsyncSignal _work = new AsyncSignal();
         private readonly SemaphoreSlim _slots;
@@ -153,7 +158,8 @@ namespace NetSync.Sending {
             }
             lock (_lock) {
                 if (Volatile.Read(ref _disposed) == 1) {
-                    return false; // shut down meanwhile: caller still owns the buffer
+                    _slots.Release();
+                    return false; // the caller still owns the buffer
                 }
                 PushLocked(buffer, length, pooled, priority);
             }

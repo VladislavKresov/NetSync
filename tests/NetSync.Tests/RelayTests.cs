@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -6,6 +7,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using NetSync.Diagnostics;
 using NetSync.Peers;
 using NetSync.Relay;
 using NetSync.Transports;
@@ -70,6 +72,46 @@ namespace NetSync.Tests {
             }
 
             public int ReceiveFrom(byte[] buffer, out IPEndPoint remote) => _inner.ReceiveFrom(buffer, out remote);
+
+            public void Dispose() => _inner.Dispose();
+        }
+
+        /// <summary>Observes the chosen route and can cut only the direct path after punching.</summary>
+        private sealed class RouteSocket : IDatagramSocket {
+            private readonly DatagramSocket _inner = new DatagramSocket(AddressFamily.InterNetwork);
+            public volatile bool BlockDirect;
+            public volatile bool SentDirect;
+            public volatile bool ReceivedPunch;
+            public volatile bool HostRegistered;
+            public volatile int IntroducedAddressFamily = -1;
+            public int Registrations;
+            public int RelayedPackets;
+
+            public void SendTo(byte[] buffer, int offset, int count, IPEndPoint remote) {
+                if (buffer[offset] == RelayProtocol.Punch || buffer[offset] == RelayProtocol.DirectData) {
+                    if (BlockDirect) {
+                        return;
+                    }
+                    if (buffer[offset] == RelayProtocol.DirectData) {
+                        SentDirect = true;
+                    }
+                }
+                _inner.SendTo(buffer, offset, count, remote);
+            }
+
+            public int ReceiveFrom(byte[] buffer, out IPEndPoint remote) {
+                int count = _inner.ReceiveFrom(buffer, out remote);
+                if (count > 0) {
+                    switch (buffer[0]) {
+                        case RelayProtocol.Punch: ReceivedPunch = true; break;
+                        case RelayProtocol.HostRegistered: HostRegistered = true; break;
+                        case RelayProtocol.Introduce: IntroducedAddressFamily = buffer[5 + RelayProtocol.NonceSize]; break;
+                        case RelayProtocol.ClientRegistered: Interlocked.Increment(ref Registrations); break;
+                        case RelayProtocol.RelayData: Interlocked.Increment(ref RelayedPackets); break;
+                    }
+                }
+                return count;
+            }
 
             public void Dispose() => _inner.Dispose();
         }
@@ -161,8 +203,9 @@ namespace NetSync.Tests {
         }
 
         private static async Task<Setup> StartAsync(bool allowDirect, Func<AddressFamily, IDatagramSocket>? hostNat = null,
-                                                    Func<AddressFamily, IDatagramSocket>? clientNat = null, KeyExchangeMode mode = KeyExchangeMode.None) {
-            var setup = new Setup { Relay = new NetRelayServer() };
+                                                    Func<AddressFamily, IDatagramSocket>? clientNat = null, KeyExchangeMode mode = KeyExchangeMode.None,
+                                                    bool? clientAllowDirect = null, bool relayAllowDirect = true) {
+            var setup = new Setup { Relay = new NetRelayServer { AllowDirect = relayAllowDirect } };
             int relayPort = await setup.Relay.StartAsync(0);
             var relayEndPoint = new IPEndPoint(IPAddress.Loopback, relayPort);
 
@@ -180,7 +223,7 @@ namespace NetSync.Tests {
 
             var clientConfig = Config();
             Secure(clientConfig, mode);
-            var clientRoom = new RelayRoom(setup.RoomId) { AllowDirect = allowDirect };
+            var clientRoom = new RelayRoom(setup.RoomId) { AllowDirect = clientAllowDirect ?? allowDirect };
             if (clientNat != null) {
                 clientRoom.SocketFactory = clientNat;
             }
@@ -236,6 +279,226 @@ namespace NetSync.Tests {
         }
 
         // ------------------------------------------------------------ tests
+
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public async Task Either_Peer_Can_Require_The_Relay(bool hostDirect, bool clientDirect) {
+            var host = new RouteSocket();
+            var client = new RouteSocket();
+            using var setup = await StartAsync(hostDirect, _ => host, _ => client, clientAllowDirect: clientDirect);
+            var disabled = hostDirect ? client : host;
+            await WaitUntilAsync(() => disabled.ReceivedPunch);
+            await EchoAllChannelsAsync(setup.Client);
+            Assert.False(setup.Client.IsDegraded);
+            Assert.False(disabled.SentDirect);
+        }
+
+        [Fact]
+        public async Task Relay_Can_Disable_Punching_In_Both_Directions() {
+            var host = new RouteSocket();
+            var client = new RouteSocket();
+            using var setup = await StartAsync(true, _ => host, _ => client, relayAllowDirect: false);
+            await WaitUntilAsync(() => host.IntroducedAddressFamily >= 0);
+            Assert.Equal(0, host.IntroducedAddressFamily);
+            await EchoAllChannelsAsync(setup.Client);
+            Assert.False(setup.Client.IsDegraded);
+            Assert.False(client.ReceivedPunch);
+            Assert.False(host.ReceivedPunch);
+        }
+
+        [Fact]
+        public async Task Restarted_Udp_Host_Waits_For_The_New_Sockets_Registration() {
+            using var relay = new NetRelayServer();
+            var endpoint = new IPEndPoint(IPAddress.Loopback, await relay.StartAsync(0));
+            RouteSocket socket = null!;
+            var room = new RelayRoom("REUSE") { RelayEndPoint = endpoint, SocketFactory = _ => socket = new RouteSocket() };
+            using var host = room.Udp.CreateServer(new TransportSettings());
+            await host.StartAsync(0);
+            var original = socket;
+            Assert.True(original.HostRegistered);
+            await host.StopAsync();
+            await WaitUntilAsync(() => relay.RoomCount == 0);
+            await host.StartAsync(0);
+            Assert.NotSame(original, socket);
+            Assert.True(socket.HostRegistered);
+        }
+
+        [Fact]
+        public async Task Reusing_A_Room_Does_Not_Revive_Its_Previous_Reconnect_Loop() {
+            using var first = new NetRelayServer();
+            using var second = new NetRelayServer();
+            var endpoint = new IPEndPoint(IPAddress.Loopback, await first.StartAsync(0));
+            var next = new IPEndPoint(IPAddress.Loopback, await second.StartAsync(0));
+            var room = new RelayRoom("RESTORE") { RelayEndPoint = endpoint };
+            var session = await room.AcquireHostSessionAsync(NullNetLogger.Instance, default);
+            var closed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            session.OnClosed(() => closed.TrySetResult(true));
+            session.StartReceiving();
+            first.Stop();
+            await WithTimeout(closed.Task);
+
+            // A second transport is waiting for the replacement when both transports stop.
+            var pending = room.AcquireHostSessionAsync(NullNetLogger.Instance, default);
+            room.ReleaseHostSession();
+            room.ReleaseHostSession();
+            room.RelayEndPoint = next;
+            var current = await room.AcquireHostSessionAsync(NullNetLogger.Instance, default);
+            try {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.False(current.IsClosed);
+                Assert.Equal(1, second.RoomCount);
+            }
+            finally {
+                room.ReleaseHostSession();
+            }
+        }
+
+        [Fact]
+        public async Task Direct_Udp_Refreshes_Registration_And_Can_Fall_Back_To_Relay() {
+            var host = new RouteSocket();
+            var client = new RouteSocket();
+            using var setup = await StartAsync(true, _ => host, _ => client);
+            await WaitUntilAsync(() => host.SentDirect && client.SentDirect);
+            int registrations = Volatile.Read(ref client.Registrations);
+            // Wait for a refresh after punching, not a retry during the initial registration.
+            await WaitUntilAsync(() => Volatile.Read(ref client.Registrations) > registrations);
+            host.BlockDirect = client.BlockDirect = true;
+            int atHost = Volatile.Read(ref host.RelayedPackets);
+            int atClient = Volatile.Read(ref client.RelayedPackets);
+            await WaitUntilAsync(() => Volatile.Read(ref host.RelayedPackets) > atHost &&
+                                       Volatile.Read(ref client.RelayedPackets) > atClient);
+            await EchoAllChannelsAsync(setup.Client);
+            Assert.False(setup.Client.IsDegraded);
+        }
+
+        [Fact]
+        public async Task Reusing_A_Udp_Endpoint_Replaces_Only_Its_Old_Registration() {
+            using var relay = new NetRelayServer { MaxClientsPerRoom = 1, AllowDirect = false };
+            var endpoint = new IPEndPoint(IPAddress.Loopback, await relay.StartAsync(0));
+            using var first = new RelayRoom("A") { RelayEndPoint = endpoint, AllowDirect = false }.Udp.CreateServer(new TransportSettings());
+            using var second = new RelayRoom("B") { RelayEndPoint = endpoint, AllowDirect = false }.Udp.CreateServer(new TransportSettings());
+            await first.StartAsync(0);
+            await second.StartAsync(0);
+            using var client = new UdpClient(AddressFamily.InterNetwork);
+            client.Connect(endpoint);
+
+            async Task<uint> Register(string roomId, byte nonce) {
+                var room = RelayProtocol.EncodeRoom(roomId);
+                var packet = new byte[2 + room.Length + RelayProtocol.NonceSize];
+                packet[0] = RelayProtocol.ClientRegister;
+                packet[1] = RelayProtocol.Version;
+                room.CopyTo(packet, 2);
+                packet[^1] = nonce;
+                var reply = await TestUdp.RequestAsync(client, packet);
+                Assert.Equal(RelayProtocol.ClientRegistered, reply.Buffer[0]);
+                return BinaryPrimitives.ReadUInt32BigEndian(reply.Buffer.AsSpan(1));
+            }
+
+            uint original = await Register("A", 1);
+            Assert.Equal(original, await Register("A", 1)); // same nonce retries in a full room
+            Assert.NotEqual(original, await Register("A", 2)); // reconnect with a fresh nonce
+            uint moved = await Register("B", 3);
+            await first.StopAsync();
+            await WaitUntilAsync(() => relay.RoomCount == 1);
+            Assert.Equal(moved, await Register("B", 3)); // closing A must leave B's mapping intact
+        }
+
+        [Fact]
+        public async Task Peer_Close_Follows_All_Data_Already_Queued_For_The_Host() {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var ct = timeout.Token;
+            using var relay = new NetRelayServer();
+            int port = await relay.StartAsync(0);
+            byte[] hello = RelayProtocol.EncodeHello("DRAIN", null);
+            using var host = new TcpClient { ReceiveBufferSize = 64 * 1024 };
+            await host.ConnectAsync(IPAddress.Loopback, port, ct);
+            using var frames = new FramedConnection(host, NullNetLogger.Instance);
+            await host.GetStream().WriteAsync(RelayProtocol.Frame(RelayProtocol.HostHello, hello), ct);
+            Assert.Equal(RelayProtocol.HostWelcome, (await frames.ReadOneAsync(1024, ct)).Kind);
+
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, port, ct);
+            var stream = client.GetStream();
+            await stream.WriteAsync(RelayProtocol.Frame(RelayProtocol.ClientHello, hello), ct);
+            var welcome = new byte[RelayProtocol.FrameHeaderSize];
+            await stream.ReadExactlyAsync(welcome, ct);
+            Assert.Equal(RelayProtocol.ClientWelcome, welcome[0]);
+            Assert.Equal(RelayProtocol.PeerOpen, (await frames.ReadOneAsync(1024, ct)).Kind);
+
+            // Hold the host reader until the relay has processed EOF and queued PeerClose.
+            // The burst exceeds the socket buffers, leaving PeerData in the send queue.
+            const int count = 128;
+            var data = RelayProtocol.Frame(RelayProtocol.Data, new byte[64 * 1024]);
+            for (int i = 0; i < count; i++) {
+                await stream.WriteAsync(data, ct);
+            }
+            client.Client.Shutdown(SocketShutdown.Send);
+            Assert.Equal(0, await stream.ReadAsync(welcome, ct));
+            for (int i = 0; i < count; i++) {
+                Assert.Equal(RelayProtocol.PeerData, (await frames.ReadOneAsync(RelayProtocol.MaxFrameBody, ct)).Kind);
+            }
+            Assert.Equal(RelayProtocol.PeerClose, (await frames.ReadOneAsync(1024, ct)).Kind);
+        }
+
+        [Fact]
+        public async Task Peer_Close_Waits_For_Space_In_A_Full_Queue() {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = timeout.Token;
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            using var sender = new TcpClient { SendBufferSize = 64 * 1024 };
+            await sender.ConnectAsync((IPEndPoint)listener.LocalEndpoint, ct);
+            using var receiver = await listener.AcceptTcpClientAsync(ct);
+            using var writer = new FramedConnection(sender, NullNetLogger.Instance, maxQueuedJobs: 1);
+            using var reader = new FramedConnection(receiver, NullNetLogger.Instance);
+            var data = new byte[64 * 1024];
+            var id = new byte[] { 0, 0, 0, 1 };
+            int queued = 0;
+            while (queued < 128 && writer.TrySend(RelayProtocol.PeerData, id, data)) {
+                queued++;
+            }
+            Assert.InRange(queued, 1, 127);
+            var closing = writer.SendPeerCloseAsync(id, ct);
+            for (int i = 0; i < queued; i++) {
+                Assert.Equal(RelayProtocol.PeerData, (await reader.ReadOneAsync(RelayProtocol.MaxFrameBody, ct)).Kind);
+            }
+            await closing;
+            var close = await reader.ReadOneAsync(1024, ct);
+            Assert.Equal(RelayProtocol.PeerClose, close.Kind);
+            Assert.Equal(id, close.Body);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Concurrent_Joins_Respect_The_Last_Room_Or_Client_Slot(bool hosting) {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = timeout.Token;
+            using var relay = new NetRelayServer { MaxRooms = 1, MaxClientsPerRoom = 1 };
+            var endpoint = new IPEndPoint(IPAddress.Loopback, await relay.StartAsync(0));
+            using var owner = hosting ? null : await RelayHostSession.ConnectAsync(endpoint, "ONLY", null, NullNetLogger.Instance, ct);
+            var sockets = Enumerable.Range(0, 12).Select(_ => new TcpClient()).ToArray();
+            try {
+                await Task.WhenAll(sockets.Select(client => client.ConnectAsync(endpoint, ct).AsTask()));
+                var replies = await Task.WhenAll(sockets.Select(async (client, i) => {
+                    var stream = client.GetStream();
+                    var hello = RelayProtocol.EncodeHello(hosting ? $"ROOM{i}" : "ONLY", null);
+                    await stream.WriteAsync(RelayProtocol.Frame(hosting ? RelayProtocol.HostHello : RelayProtocol.ClientHello, hello), ct);
+                    var header = new byte[RelayProtocol.FrameHeaderSize];
+                    await stream.ReadExactlyAsync(header, ct);
+                    return header[0];
+                }));
+                Assert.Single(replies, kind => kind == (hosting ? RelayProtocol.HostWelcome : RelayProtocol.ClientWelcome));
+                Assert.Equal(sockets.Length - 1, replies.Count(kind => kind == RelayProtocol.Refused));
+                Assert.Equal(1, relay.RoomCount);
+            }
+            finally {
+                foreach (var socket in sockets) {
+                    socket.Dispose();
+                }
+            }
+        }
 
         [Fact]
         public async Task Relay_Carries_Every_Channel_And_The_Host_Still_Serves_Lan_Clients() {

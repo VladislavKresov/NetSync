@@ -13,5 +13,5 @@ tags: [project]
 | Path MTU discovery is skipped on macOS | the runtime can't forbid fragmentation there, so fragments stay at the safe 1100 bytes | none needed; slightly more packets for bulk data |
 | No connection migration | a client whose address changes reconnects instead | would need a connection id in the envelope |
 | No JavaScript/TypeScript client | browsers need .NET (Blazor) for now | separate package — [Roadmap](Roadmap.md) |
-| Verified in Unity 2021.3 (Mono) and 6000.2 (IL2CPP) on Windows only | Android, iOS and macOS are untested | run the adapter's PlayMode tests on devices |
+| Unity coverage includes Windows (2021.3 and 6000.2, including a 6000.2 IL2CPP player) and an Android 14 x86-64 emulator (6000.2 IL2CPP) | physical Android and iOS devices and Unity on macOS still need verification | run the adapter's PlayMode tests on devices and check the [release checklist](Roadmap.md) |
 | A few dependencies go against the layering | `ReliableEndpoint`/`LinkSecurity` build `PeerProtocol` messages, the relay reuses `ConnectionCrypto.FixedTimeEquals`, transports use `ChannelPriority` from the reliability folder | see [Dependencies against the layering](../4%20Diagrams/Dependency%20overview.md#dependencies-against-the-layering); candidates for small moves (e.g. a shared constant-time helper in `Internal`) |

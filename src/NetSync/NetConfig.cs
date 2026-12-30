@@ -291,7 +291,8 @@ namespace NetSync {
         /// Transport/reliability-level cap: the user limit plus room for peer headers
         /// and the channel transform (flags, IV, MAC, padding).
         /// </summary>
-        internal int WireMessageLimit => MaxMessageSize + 128;
+        private const int WireOverhead = 128;
+        internal int WireMessageLimit => MaxMessageSize + WireOverhead;
 
         internal Transports.ITransportFactory GetTransportFactory(TransportType slot) {
             if (!TransportFactories.TryGetValue(slot, out var factory)) {
@@ -355,6 +356,9 @@ namespace NetSync {
         internal void ValidateLimits() {
             if (MaxMessageSize < 1024) {
                 throw new InvalidOperationException("NetConfig.MaxMessageSize must be at least 1024 bytes.");
+            }
+            if (MaxMessageSize > int.MaxValue - WireOverhead) {
+                throw new InvalidOperationException("NetConfig.MaxMessageSize must leave room for protocol headers.");
             }
             if (MaxPendingEvents < 1) {
                 throw new InvalidOperationException("NetConfig.MaxPendingEvents must be positive.");

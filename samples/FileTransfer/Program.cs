@@ -50,13 +50,21 @@ static async Task<Server> StartServerAsync(int port, string folder) {
     var done = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
     server.ConnectionOpened += connection => {
         // One receiver per sender. The name comes from the remote: never use it as a path as is.
-        var receiver = new NetStreamReceiver(info => File.Create(Path.Combine(folder, SafeName(info.Name))));
+        var receiver = new NetStreamReceiver(info =>
+            new FileStream(Path.Combine(folder, SafeName(info.Name)), FileMode.CreateNew, FileAccess.Write));
         receiver.StreamStarted += info => Console.WriteLine($"[server] receiving '{info.Name}' ({Megabytes(info.Length)}) from {connection}");
         receiver.StreamCompleted += info => {
             Console.WriteLine($"[server] saved '{info.Name}'");
             done.TrySetResult(Path.Combine(folder, SafeName(info.Name)));
+            // This sample sends one file per connection. Confirm it only after the destination closed.
+            _ = connection.SendAsync(Files, new byte[] { 1 });
         };
-        receiver.StreamFailed += (info, reason) => Console.WriteLine($"[server] '{info.Name}' failed: {reason}");
+        receiver.StreamFailed += (info, reason) => {
+            Console.WriteLine($"[server] '{info.Name}' failed: {reason}");
+            if (connection.IsConnected) {
+                _ = connection.SendAsync(Files, new byte[] { 0 });
+            }
+        };
         connection.Tag = receiver;
     };
     server.ConnectionClosed += (connection, _) => (connection.Tag as NetStreamReceiver)?.Dispose();
@@ -75,7 +83,16 @@ static async Task<Server> StartServerAsync(int port, string folder) {
 static async Task SendFileAsync(string host, int port, string path) {
     using var client = new NetClient(MakeConfig());
     var rtt = new RoundTrips();
-    client.MessageReceived += (channel, data) => rtt.Echoed(data.Span);
+    var saved = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    client.MessageReceived += (channel, data) => {
+        if (channel == Positions && data.Length == sizeof(long)) {
+            rtt.Echoed(data.Span);
+        }
+        else if (channel == Files && data.Length == 1) {
+            saved.TrySetResult(data.Span[0] == 1);
+        }
+    };
+    client.Disconnected += _ => saved.TrySetResult(false);
     await client.ConnectAsync(host, port);
 
     using var cts = new CancellationTokenSource();
@@ -88,34 +105,44 @@ static async Task SendFileAsync(string host, int port, string path) {
 
     await using var file = new ProgressStream(File.OpenRead(path));
     var stopwatch = Stopwatch.StartNew();
-    var transfer = client.SendStreamAsync(Files, file, Path.GetFileName(path));
-    while (await Task.WhenAny(transfer, Task.Delay(500)) != transfer) {
-        Console.WriteLine($"[client] sent {Megabytes(file.Position)} of {Megabytes(file.Length)} — position round trip {rtt.Report()}");
+    try {
+        var transfer = client.SendStreamAsync(Files, file, Path.GetFileName(path));
+        while (await Task.WhenAny(transfer, Task.Delay(500)) != transfer) {
+            Console.WriteLine($"[client] sent {Megabytes(file.Position)} of {Megabytes(file.Length)} — position round trip {rtt.Report()}");
+        }
+        await transfer;
+        if (!await saved.Task.WaitAsync(TimeSpan.FromSeconds(30))) {
+            throw new IOException("The receiver did not confirm saving the file.");
+        }
     }
-    await transfer;
-    cts.Cancel();
-    await positions;
+    finally {
+        cts.Cancel();
+        await positions;
+    }
     Console.WriteLine($"[client] {Megabytes(file.Length)} sent in {stopwatch.Elapsed.TotalSeconds:F1} s " +
                       $"({file.Length / 1048576.0 / stopwatch.Elapsed.TotalSeconds:F0} MB/s); position round trip {rtt.Report()}");
     client.Disconnect();
 }
 
 static async Task DemoAsync() {
-    string source = Path.Combine(Path.GetTempPath(), "netsync-demo.bin");
-    string folder = Path.Combine(Path.GetTempPath(), "netsync-received");
+    string root = Directory.CreateTempSubdirectory("netsync-demo-").FullName;
+    string source = Path.Combine(root, "netsync-demo.bin");
+    string folder = Path.Combine(root, "received");
     var random = new byte[64 * 1024 * 1024];
     Random.Shared.NextBytes(random);
-    await File.WriteAllBytesAsync(source, random);
     try {
+        await File.WriteAllBytesAsync(source, random);
         await using var server = await StartServerAsync(0, folder);
         await SendFileAsync("127.0.0.1", server.Port, source);
         string saved = await server.Saved.WaitAsync(TimeSpan.FromSeconds(30));
         bool intact = Hash(source).AsSpan().SequenceEqual(Hash(saved));
-        Console.WriteLine(intact ? "File arrived intact (SHA-256 matches)." : "File differs!");
-        File.Delete(saved);
+        if (!intact) {
+            throw new IOException("File differs!");
+        }
+        Console.WriteLine("File arrived intact (SHA-256 matches).");
     }
     finally {
-        File.Delete(source);
+        Directory.Delete(root, recursive: true);
     }
 }
 
@@ -126,7 +153,8 @@ static byte[] Hash(string path) {
 
 static string SafeName(string name) {
     string file = Path.GetFileName(name);
-    return string.IsNullOrWhiteSpace(file) ? "received.bin" : file;
+    return string.IsNullOrWhiteSpace(file) || file is "." or ".." || file.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+        ? "received.bin" : file;
 }
 
 static string Megabytes(long bytes) => bytes < 0 ? "unknown size" : $"{bytes / 1048576.0:F1} MB";

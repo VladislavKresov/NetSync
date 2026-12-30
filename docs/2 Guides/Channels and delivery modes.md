@@ -36,7 +36,7 @@ flowchart LR
   end
 ```
 
-- On stream links priorities order the [SendQueue](../Code/Sending/SendQueue.md).
+- On stream links priorities order the [SendQueue](../Code/Sending/SendQueue.md). Fragments retain the channel priority so short messages on that channel stay behind them. Use a separate `Low` channel for background transfers.
 - On reliable UDP each channel has its own congestion window; `Low` channels use delay-based control and yield to real-time traffic ([CongestionControl](../Code/Pipeline/Reliability/CongestionControl.md)). On a simulated 2 MB/s link a `Normal` bulk transfer adds ~120 ms to real-time packets, a `Low` one ~20 ms.
 - Priority is a sender-side policy, not part of the handshake.
 

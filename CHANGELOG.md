@@ -2,6 +2,22 @@
 
 Versions follow [Semantic Versioning](https://semver.org). The wire protocol has its own version, noted for each release: peers must speak the same one.
 
+## 2.0.0-rc.10 — 2026-12-30
+
+Wire protocol v4, compatible with 2.0.0-rc.5 through rc.9. Client identity requires rc.9 or later on both sides. No public API changes.
+
+### Fixed
+- Short messages can no longer overtake earlier fragments on the same TCP, WebSocket or relay stream channel, even while a previous send waits for queue space. Use a separate low-priority channel for background transfers.
+- Sends waiting for a UDP-to-TCP switch keep their order per channel and respect cancellation.
+- Disconnecting or disposing a client cancels an outstanding connection attempt. A disconnect handler can stop automatic reconnect.
+- Server shutdown and kicks share one timeout across queueing and flushing on all links. Stopping during startup cancels pending binds and waits for rollback. Failed starts clear listener ports.
+- Approval and close now update the connection table and capacity together. Late decisions cannot reopen a closed session. Immediate close callbacks follow the open callbacks, including a disconnect inside an open handler.
+- Concurrent receivers share a single polled event budget. Incoming messages respect the application size limit independently of space reserved for protocol headers and encoding.
+- Relay UDP registrations stay alive during direct traffic. Reusing an endpoint no longer leaves stale room members. Both peers can disable direct UDP and queued data precedes the peer-close notification.
+- Restarting a room creates a fresh registration and stops the previous reconnect loop. Concurrent joins respect room and stream client limits.
+- Connectionless queries enforce the requested reply size even when the request is larger.
+- Stream receivers report destination open, write and close failures. Cancellation can complete while the abort notification waits for queue space. The FileTransfer sample waits for receiver confirmation and refuses to overwrite an existing file.
+
 ## 2.0.0-rc.9 — 2026-11-29
 
 Wire protocol v4 (compatible with 2.0.0-rc.5 – rc.8; client identities need both sides on rc.9).

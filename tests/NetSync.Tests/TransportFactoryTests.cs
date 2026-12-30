@@ -10,6 +10,59 @@ using Xunit;
 namespace NetSync.Tests {
     /// <summary>Stage 11: pluggable transports and the UDP → TCP fallback.</summary>
     public class TransportFactoryTests {
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Stop_During_Startup_Rolls_Back_Even_A_Late_Bind(bool observesCancellation) {
+            var network = new InMemoryNetwork();
+            var config = new NetConfig();
+            config.Channels[0] = new ChannelConfig(TransportType.Tcp);
+            config.TransportFactories[TransportType.Tcp] = network.Factory;
+            var resume = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            network.BeforeServerStart = ct => observesCancellation ? resume.Task.WaitAsync(ct) : resume.Task;
+            using var server = new NetServer(config);
+            var starting = server.StartAsync(41000);
+            Assert.False(starting.IsCompleted);
+            var stopping = server.StopAsync();
+            if (!observesCancellation) {
+                var alsoStopping = server.StopAsync();
+                Assert.False(alsoStopping.IsCompleted);
+                resume.SetResult(true);
+                await alsoStopping.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(0, server.Port);
+            }
+            await stopping.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => starting.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.False(server.IsRunning);
+            Assert.Equal(0, server.Port);
+            Assert.False(network.TryGetServer(41000, out _));
+            network.BeforeServerStart = null;
+            Assert.Equal(41000, await server.StartAsync(41000));
+        }
+
+        [Fact]
+        public async Task Failed_Extra_Listener_Resets_Ports_And_Allows_A_Retry() {
+            var network = new InMemoryNetwork();
+            var config = new NetConfig();
+            config.Channels[0] = new ChannelConfig(TransportType.Tcp);
+            config.TransportFactories[TransportType.Tcp] = network.Factory;
+            using var occupied = new NetServer(config);
+            int port = await occupied.StartAsync(0);
+            using var server = new NetServer(config);
+            var first = server.AddListener(TransportType.Tcp, network.Factory, 0);
+            var second = server.AddListener(TransportType.Tcp, network.Factory, port);
+            await Assert.ThrowsAsync<System.Net.Sockets.SocketException>(() => server.StartAsync(0));
+            Assert.False(server.IsRunning);
+            Assert.Equal(0, server.Port);
+            Assert.Equal(0, first.Port);
+            Assert.Equal(0, second.Port);
+
+            await occupied.StopAsync();
+            await server.StartAsync(0);
+            Assert.True(first.Port > 0);
+            Assert.Equal(port, second.Port);
+        }
+
         [Fact]
         public async Task Custom_Transports_Carry_The_Full_Stack_Including_Reliable_Udp() {
             // Both slots replaced by in-memory networks; the datagram slot loses 10%.

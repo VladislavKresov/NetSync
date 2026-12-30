@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using NetSync.Internal;
@@ -23,12 +24,28 @@ namespace NetSync.Peers {
         private const int Normal = 0;
         private const int Switching = 1;
         private const int Switched = 2;
+        private const int Aborted = 3;
+
+        // A concurrent sender must wait for the preceding TCP enqueue on *its* channel.
+        // A cancelled waiter can unlink itself without releasing the current sender.
+        private sealed class Channel {
+            public bool Busy;
+            public readonly LinkedList<TaskCompletionSource<bool>> Waiting = new LinkedList<TaskCompletionSource<bool>>();
+
+            public void Advance() {
+                Busy = Waiting.First != null;
+                if (Waiting.First is { } next) {
+                    Waiting.RemoveFirst();
+                    next.Value.SetResult(true);
+                }
+            }
+        }
 
         private int _state;
         private int _routes;   // sends currently inside the reliability layer
         private int _slot = (int)TransportType.Udp;
-        private readonly TaskCompletionSource<bool> _done =
-            new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly object _gate = new object();
+        private Dictionary<byte, Channel>? _channels;
 
         /// <summary>The link the reliability layer sends on.</summary>
         public TransportType ReliableSlot => (TransportType)Volatile.Read(ref _slot);
@@ -55,23 +72,67 @@ namespace NetSync.Peers {
         /// message waits, so it can't overtake packets still being handed over. The data is
         /// copied first: the caller's buffer is only valid until the send call returns.
         /// </summary>
-        public ValueTask SendAfterSwitchAsync(ReadOnlyMemory<byte> data, Func<ReadOnlyMemory<byte>, ValueTask> send) {
-            if (_done.Task.IsCompleted) {
-                return _done.Task.Result ? send(data) : new ValueTask(Task.FromException(Closed()));
+        public ValueTask SendAfterSwitchAsync(byte channel, ReadOnlyMemory<byte> data, Func<ReadOnlyMemory<byte>, ValueTask> send,
+                                              CancellationToken ct = default) {
+            if (ct.IsCancellationRequested) {
+                return new ValueTask(Task.FromCanceled(ct));
             }
-            var copy = Pooled.Copy(data.Span);
-            return WaitAndSendAsync(copy, data.Length, send);
+            Channel sender;
+            lock (_gate) {
+                if (_state == Aborted) {
+                    return new ValueTask(Task.FromException(Closed()));
+                }
+                _channels ??= new Dictionary<byte, Channel>();
+                if (!_channels.TryGetValue(channel, out sender!)) {
+                    _channels[channel] = sender = new Channel();
+                }
+                if (_state != Switched || sender.Busy) {
+                    var copy = Pooled.Copy(data.Span);
+                    var turn = sender.Waiting.AddLast(new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously));
+                    return WaitAndSendAsync(sender, turn, copy, data.Length, send, ct);
+                }
+                sender.Busy = true;
+            }
+            return SendNowAsync(sender, data, send, ct);
         }
 
-        private async ValueTask WaitAndSendAsync(byte[] copy, int length, Func<ReadOnlyMemory<byte>, ValueTask> send) {
+        private async ValueTask WaitAndSendAsync(Channel sender, LinkedListNode<TaskCompletionSource<bool>> turn,
+                                                  byte[] copy, int length, Func<ReadOnlyMemory<byte>, ValueTask> send, CancellationToken ct) {
             try {
-                if (!await _done.Task.ConfigureAwait(false)) {
-                    throw Closed();
+                using (ct.Register(() => {
+                    lock (_gate) {
+                        if (turn.List != null) {
+                            sender.Waiting.Remove(turn);
+                            turn.Value.TrySetCanceled(ct);
+                        }
+                    }
+                })) {
+                    if (!await turn.Value.Task.ConfigureAwait(false)) {
+                        throw Closed();
+                    }
                 }
-                await send(new ReadOnlyMemory<byte>(copy, 0, length)).ConfigureAwait(false);
+                await SendNowAsync(sender, new ReadOnlyMemory<byte>(copy, 0, length), send, ct).ConfigureAwait(false);
             }
             finally {
                 Pooled.Return(copy);
+            }
+        }
+
+        private async ValueTask SendNowAsync(Channel sender, ReadOnlyMemory<byte> data, Func<ReadOnlyMemory<byte>, ValueTask> send,
+                                             CancellationToken ct) {
+            try {
+                ct.ThrowIfCancellationRequested();
+                if (Volatile.Read(ref _state) == Aborted) {
+                    throw Closed();
+                }
+                var pending = send(data);
+                data = default; // the transport consumed the caller's memory before returning
+                await pending.ConfigureAwait(false);
+            }
+            finally {
+                lock (_gate) {
+                    sender.Advance();
+                }
             }
         }
 
@@ -101,12 +162,33 @@ namespace NetSync.Peers {
                 }
                 await Task.Delay(5, ct).ConfigureAwait(false);
             }
-            Volatile.Write(ref _state, Switched);
-            _done.TrySetResult(true);
+            lock (_gate) {
+                if (_state == Aborted) {
+                    return false;
+                }
+                Volatile.Write(ref _state, Switched);
+                if (_channels != null) {
+                    foreach (var sender in _channels.Values) {
+                        sender.Advance();
+                    }
+                }
+            }
             return true;
         }
 
         /// <summary>The connection closed: waiting sends fail instead of hanging.</summary>
-        public void Abort() => _done.TrySetResult(false);
+        public void Abort() {
+            lock (_gate) {
+                Volatile.Write(ref _state, Aborted);
+                if (_channels != null) {
+                    foreach (var sender in _channels.Values) {
+                        while (sender.Waiting.First is { } next) {
+                            sender.Waiting.RemoveFirst();
+                            next.Value.SetResult(false);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

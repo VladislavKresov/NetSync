@@ -4,10 +4,54 @@ using System.Threading;
 using System.Threading.Tasks;
 using NetSync.Diagnostics;
 using NetSync.Sending;
+using NetSync.Transports;
 using Xunit;
 
 namespace NetSync.Tests {
     public class SendQueueTests {
+        [Fact]
+        public async Task Backpressured_Fragments_Keep_Their_Turn_Even_For_Unawaited_Sends() {
+            var lengths = new List<int>();
+            using var receiver = new MessageLink((_, _, _) => default, new TransportSettings());
+            using var sender = new MessageLink((buffer, count, _) => {
+                receiver.HandleMessage(buffer, 0, count, (_, _, length) => lengths.Add(length));
+                return default;
+            }, new TransportSettings());
+            // Hold the writer so part of the transfer waits beyond the queue's 4 MiB budget.
+            var large = new byte[5 * 1024 * 1024];
+            var first = sender.SendAsync(default, large, SendPriority.Normal, CancellationToken.None);
+            Assert.False(first.IsCompleted);
+            using var cancel = new CancellationTokenSource();
+            var cancelled = sender.SendAsync(default, new byte[9], SendPriority.Normal, cancel.Token).AsTask();
+            var second = sender.SendAsync(default, new byte[5], SendPriority.Normal, CancellationToken.None);
+            cancel.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.False(second.IsCompleted);
+            sender.Start();
+            await first.AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            await second.AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(await sender.SendQueue.WaitUntilIdleAsync(5000));
+            Assert.Equal(new[] { large.Length, 5 }, lengths);
+        }
+
+        [Fact]
+        public async Task Short_Message_Waits_For_All_Preceding_Fragments_Of_The_Same_Priority() {
+            var lengths = new List<int>();
+            using var receiver = new MessageLink((_, _, _) => default, new TransportSettings());
+            using var sender = new MessageLink((buffer, count, _) => {
+                receiver.HandleMessage(buffer, 0, count, (_, _, length) => lengths.Add(length));
+                return default;
+            }, new TransportSettings());
+
+            // Hold the writer until both messages are queued, like a slow stream transport.
+            var large = new byte[256 * 1024];
+            await sender.SendAsync(default, large, SendPriority.Normal, CancellationToken.None);
+            await sender.SendAsync(default, new byte[5], SendPriority.Normal, CancellationToken.None);
+            sender.Start();
+            Assert.True(await sender.SendQueue.WaitUntilIdleAsync(5000));
+            Assert.Equal(new[] { large.Length, 5 }, lengths);
+        }
+
         [Fact]
         public async Task WaitUntilIdle_Waits_For_The_Write_In_Progress() {
             var entered = new SemaphoreSlim(0);

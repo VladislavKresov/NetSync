@@ -34,11 +34,22 @@ Modules: [NetMessages](../Code/Messaging/NetMessages.md) (`INetMessage`, `NetMes
 ## Streams: files of any size
 
 ```csharp
-await client.SendStreamAsync(channel: 3, File.OpenRead("level.pak"), name: "level.pak");
+// Server setup, before accepting connections. Stream ids are local to the sender.
+server.ConnectionOpened += connection => {
+    var receiver = new NetStreamReceiver(_ =>
+        File.Open(Path.Combine(downloads, Path.GetRandomFileName()), FileMode.CreateNew));
+    receiver.StreamCompleted += info => Console.WriteLine($"got {info.Name}");
+    receiver.StreamFailed += (info, reason) => Console.WriteLine($"{info.Name} failed ({reason})");
+    connection.Tag = receiver;
+};
+server.MessageReceived += (connection, channel, data) => {
+    if (channel == 3 && connection.Tag is NetStreamReceiver receiver) receiver.HandleMessage(data);
+};
+server.ConnectionClosed += (connection, _) => (connection.Tag as NetStreamReceiver)?.Dispose();
 
-var receiver = new NetStreamReceiver(info => File.Create(Path.Combine(downloads, Path.GetFileName(info.Name))));
-receiver.StreamCompleted += info => Console.WriteLine($"got {info.Name}");
-server.MessageReceived += (conn, channel, data) => { if (channel == 3) receiver.HandleMessage(data); };
+// Client, once connected
+using var file = File.OpenRead("level.pak");
+await client.SendStreamAsync(3, file, name: "level.pak");
 ```
 
 ```mermaid
@@ -58,6 +69,8 @@ sequenceDiagram
 
 - Memory stays at a few MB: backpressure of the [SendQueue](../Code/Sending/SendQueue.md) or the reliable window paces the reader.
 - Use an ordered reliable channel dedicated to streams, ideally `ChannelPriority.Low`.
+- `SendStreamAsync` completes when the sender has handed the final message to the transport. If the sender needs to know the file was saved, send a reply from `StreamCompleted` and wait for it before disconnecting. The FileTransfer sample does this for one file per connection.
+- Create the downloads directory first. Use local file names, enforce your own storage quota and clean up partial files on failure.
 - The receiver opens at most `MaxActiveStreams` (16) at once (`StreamRefused` beyond), ends a stream with `StreamFailed` when the destination can't be written, and the name comes from the remote — sanitize it.
 
 Module: [NetStreams](../Code/Streams/NetStreams.md). Sample: [FileTransfer](Samples.md#filetransfer).

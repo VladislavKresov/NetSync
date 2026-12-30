@@ -8,7 +8,7 @@ using NetSync.Sending;
 
 namespace NetSync.Transports {
     /// <summary>
-    /// Sends a large message as fragment frames through a send queue, with backpressure —
+    /// Sends one complete message (a single frame or a series of fragments) with backpressure —
     /// for stream links (TCP frames: [type][length][body]) and message links (WebSocket
     /// messages: [type][body]) alike.
     ///
@@ -28,9 +28,64 @@ namespace NetSync.Transports {
         /// <param name="ct">Cancels waiting for queue space.</param>
         public static ValueTask SendAsync(SendQueue queue, ReadOnlyMemory<byte> prefix, ReadOnlyMemory<byte> payload,
                                           SendPriority priority, NetMetrics? metrics, bool lengthPrefixed, CancellationToken ct) {
+            if (ct.IsCancellationRequested) {
+                return new ValueTask(Task.FromCanceled(ct));
+            }
+            if (priority == SendPriority.Critical) {
+                priority = SendPriority.High; // critical is reserved for keepalives
+            }
+            var gate = queue.MessageGate(priority);
+            if (!gate.Wait(0)) {
+                return WaitForTurnAsync(gate, queue, prefix, payload, priority, metrics, lengthPrefixed, ct);
+            }
+            return SendInTurnAsync(gate, queue, prefix, payload, priority, metrics, lengthPrefixed, ct);
+        }
+
+        private static async ValueTask WaitForTurnAsync(SemaphoreSlim gate, SendQueue queue, ReadOnlyMemory<byte> prefix,
+                                                        ReadOnlyMemory<byte> payload, SendPriority priority, NetMetrics? metrics,
+                                                        bool lengthPrefixed, CancellationToken ct) {
+            int length = checked(prefix.Length + payload.Length);
+            var copy = Pooled.Rent(length);
+            try {
+                prefix.Span.CopyTo(copy);
+                payload.Span.CopyTo(copy.AsSpan(prefix.Length));
+                prefix = payload = default;
+                await gate.WaitAsync(ct).ConfigureAwait(false);
+                await SendInTurnAsync(gate, queue, default, copy.AsMemory(0, length), priority, metrics, lengthPrefixed, ct)
+                    .ConfigureAwait(false);
+            }
+            finally {
+                Pooled.Return(copy);
+            }
+        }
+
+        private static async ValueTask SendInTurnAsync(SemaphoreSlim gate, SendQueue queue, ReadOnlyMemory<byte> prefix,
+                                                      ReadOnlyMemory<byte> payload, SendPriority priority, NetMetrics? metrics,
+                                                      bool lengthPrefixed, CancellationToken ct) {
+            try {
+                int totalLength = checked(prefix.Length + payload.Length);
+                if (totalLength >= PacketFragmenter.MaxUnfragmentedSize) {
+                    await SendFragmentsAsync(queue, prefix, payload, priority, metrics, lengthPrefixed, ct).ConfigureAwait(false);
+                    return;
+                }
+                var frame = lengthPrefixed
+                    ? PacketProtocol.RentTcpDataFrame(prefix.Span, payload.Span, out int length)
+                    : PacketProtocol.RentUdpDataPacket(prefix.Span, payload.Span, out length);
+                var queued = queue.EnqueueOrWaitAsync(frame, length, priority, ct);
+                metrics?.IncrementPacketsSent();
+                await queued.ConfigureAwait(false);
+                metrics?.UpdateSendQueueSize(queue.Count);
+            }
+            finally {
+                gate.Release();
+            }
+        }
+
+        private static ValueTask SendFragmentsAsync(SendQueue queue, ReadOnlyMemory<byte> prefix, ReadOnlyMemory<byte> payload,
+                                                   SendPriority priority, NetMetrics? metrics, bool lengthPrefixed, CancellationToken ct) {
             int totalLength = prefix.Length + payload.Length;
             uint seqId = PacketFragmenter.NextSequenceId();
-            uint count = (uint)((totalLength + PacketFragmenter.FragmentSizeTcp - 1) / PacketFragmenter.FragmentSizeTcp);
+            uint count = (uint)(1 + (totalLength - 1) / PacketFragmenter.FragmentSizeTcp);
             for (uint i = 0; i < count; i++) {
                 int offset = (int)(i * PacketFragmenter.FragmentSizeTcp);
                 int chunkLength = Math.Min(PacketFragmenter.FragmentSizeTcp, totalLength - offset);

@@ -55,10 +55,11 @@ namespace NetSync.Discovery {
             if (maxResponseSize < 0 || maxResponseSize > MaxResponseSize) {
                 throw new ArgumentOutOfRangeException(nameof(maxResponseSize), $"0..{MaxResponseSize}");
             }
-            if (HeaderSize + request.Length > MaxResponseSize + HeaderSize) {
+            if (request.Length > MaxResponseSize) {
                 throw new ArgumentException($"A query request is limited to {MaxResponseSize} bytes", nameof(request));
             }
 
+            ct.ThrowIfCancellationRequested();
             int datagramLength = Math.Max(HeaderSize + request.Length, ReplyHeaderSize + maxResponseSize);
             var datagram = new byte[datagramLength];
             datagram[0] = (byte)PacketType.Query;
@@ -70,9 +71,14 @@ namespace NetSync.Discovery {
 
             using var socket = new Socket(server.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
             socket.Connect(server);
-            var receiveBuffer = new byte[ReplyHeaderSize + MaxResponseSize];
+            // A datagram truncated by the OS must still exceed the caller's limit.
+            var receiveBuffer = new byte[ReplyHeaderSize + maxResponseSize + 1];
             Task<int>? receive = null; // at most one receive in flight; it survives across attempts
             for (int attempt = 0; attempt < Math.Max(1, attempts); attempt++) {
+                if (ct.IsCancellationRequested) {
+                    receive?.ObserveFaults();
+                    ct.ThrowIfCancellationRequested();
+                }
                 var stopwatch = Stopwatch.StartNew();
                 try {
                     await socket.SendAsync(new ArraySegment<byte>(datagram), SocketFlags.None).ConfigureAwait(false);
@@ -87,7 +93,10 @@ namespace NetSync.Discovery {
                     }
                     receive ??= socket.ReceiveAsync(new ArraySegment<byte>(receiveBuffer), SocketFlags.None);
                     var winner = await Task.WhenAny(receive, Task.Delay(remaining, ct)).ConfigureAwait(false);
-                    ct.ThrowIfCancellationRequested();
+                    if (ct.IsCancellationRequested) {
+                        receive.ObserveFaults();
+                        ct.ThrowIfCancellationRequested();
+                    }
                     if (winner != receive) {
                         break; // next attempt; the pending receive stays armed
                     }
@@ -100,7 +109,8 @@ namespace NetSync.Discovery {
                     catch (SocketException) {
                         continue; // ICMP noise (Windows reports it on receive): keep listening
                     }
-                    if (received >= ReplyHeaderSize && receiveBuffer[0] == (byte)PacketType.QueryReply &&
+                    if (received >= ReplyHeaderSize && received - ReplyHeaderSize <= maxResponseSize &&
+                        receiveBuffer[0] == (byte)PacketType.QueryReply &&
                         receiveBuffer.AsSpan(1, 4).SequenceEqual(id)) {
                         return new NetQueryResult(receiveBuffer.AsSpan(ReplyHeaderSize, received - ReplyHeaderSize).ToArray(),
                                                   stopwatch.Elapsed.TotalMilliseconds);

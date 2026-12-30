@@ -35,6 +35,7 @@ namespace NetSync.Peers {
             public readonly Dictionary<TransportType, TaskCompletionSource<bool>> Handshakes = new Dictionary<TransportType, TaskCompletionSource<bool>>();
             public readonly TaskCompletionSource<bool> Joined = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             public readonly CancellationTokenSource Cts = new CancellationTokenSource();
+            public CancellationToken ConnectToken;
             public readonly object CryptoLock = new object();
             public readonly byte[]?[] Hellos = new byte[2][]; // per slot: UDP may carry a server cookie
             public ReliableEndpoint? Reliable;
@@ -51,7 +52,6 @@ namespace NetSync.Peers {
             public long Token;
             public long ConnectionId;
             public int UdpHelloStarted;
-            public int JoinedFlag;
             public int Established; // set once the server accepted the Join
             public int Closed;
             public int Degraded;    // UDP given up: UDP channels ride the TCP link
@@ -86,10 +86,9 @@ namespace NetSync.Peers {
         private readonly bool _hasReliableUdp;
         private readonly INetLogger _logger;
         private readonly EventDispatcher _dispatcher;
-        private Session? _session;
-        private int _connectInProgress;
-        private IPEndPoint? _lastEndpoint;
-        private byte[] _lastConnectData = Array.Empty<byte>();
+        private readonly object _lifecycleLock = new object();
+        private volatile Session? _session;
+        private CancellationTokenSource? _pendingConnect;
         private CancellationTokenSource? _reconnectCts;
 
         /// <summary>Server-assigned connection id, 0 before the handshake completes.</summary>
@@ -239,6 +238,11 @@ namespace NetSync.Peers {
                 await ConnectAsync(new IPEndPoint(literal, port), connectData, ct).ConfigureAwait(false);
                 return;
             }
+            ValidateConnectData(connectData);
+            await StartConnectAsync(token => ConnectHostAsync(host, port, connectData.ToArray(), token), ct).ConfigureAwait(false);
+        }
+
+        private async Task ConnectHostAsync(string host, int port, byte[] connectData, CancellationToken ct) {
             // Try addresses in the order the OS prefers (RFC 6724). On IPv6-only networks
             // with NAT64 (common on mobile, required by App Store review) the usable
             // address is a synthesized IPv6 one — never force IPv4 first.
@@ -254,7 +258,7 @@ namespace NetSync.Peers {
             Exception? last = null;
             foreach (var address in addresses) {
                 try {
-                    await ConnectAsync(new IPEndPoint(address, port), connectData, ct).ConfigureAwait(false);
+                    await ConnectCoreAsync(new IPEndPoint(address, port), connectData, ct).ConfigureAwait(false);
                     return;
                 }
                 catch (Exception ex) when (!(ex is OperationCanceledException) && !(ex is InvalidOperationException)) {
@@ -270,11 +274,14 @@ namespace NetSync.Peers {
 
         /// <inheritdoc cref="ConnectAsync(string, int, ReadOnlyMemory{byte}, CancellationToken)"/>
         public Task ConnectAsync(IPEndPoint endpoint, ReadOnlyMemory<byte> connectData, CancellationToken ct = default) {
+            ValidateConnectData(connectData);
+            return StartConnectAsync(token => ConnectCoreAsync(endpoint, connectData.ToArray(), token), ct);
+        }
+
+        private static void ValidateConnectData(ReadOnlyMemory<byte> connectData) {
             if (connectData.Length > PeerProtocol.MaxConnectDataSize) {
                 throw new ArgumentException($"Connect data is limited to {PeerProtocol.MaxConnectDataSize} bytes", nameof(connectData));
             }
-            StopReconnecting();
-            return ConnectCoreAsync(endpoint, connectData.ToArray(), ct);
         }
 
         /// <summary>
@@ -325,8 +332,8 @@ namespace NetSync.Peers {
         /// </summary>
         private ValueTask SendAfterUdpHandover(Session session, byte channel, ChannelConfig channelConfig, ReadOnlyMemory<byte> data, CancellationToken ct) {
             var priority = PriorityMapping.ToSendPriority(channelConfig.Priority);
-            return session.Handover.SendAfterSwitchAsync(data,
-                payload => SendOnLinkAsync(session, TransportType.Tcp, PeerProtocol.DataPrefix(channel), payload, priority, ct));
+            return session.Handover.SendAfterSwitchAsync(channel, data,
+                payload => SendOnLinkAsync(session, TransportType.Tcp, PeerProtocol.DataPrefix(channel), payload, priority, ct), ct);
         }
 
         /// <summary>
@@ -360,9 +367,18 @@ namespace NetSync.Peers {
         /// <summary>Drains queued events (Polled mode). Returns the number of events handled.</summary>
         public int PollEvents(int maxEvents = int.MaxValue) => _dispatcher.Poll(maxEvents);
 
+        /// <summary>Cancels a pending connection or reconnect and closes the current session.</summary>
         public void Disconnect() {
-            StopReconnecting();
-            var session = _session;
+            Session? session;
+            CancellationTokenSource? pending;
+            lock (_lifecycleLock) {
+                session = _session;
+                _session = null; // a racing remote close must not schedule a reconnect
+                pending = _pendingConnect ?? _reconnectCts;
+                _pendingConnect = null;
+                _reconnectCts = null;
+            }
+            pending?.Cancel();
             if (session == null) {
                 return;
             }
@@ -443,18 +459,17 @@ namespace NetSync.Peers {
                     break;
 
                 case PeerProtocol.MsgData:
-                    if (count >= PeerProtocol.DataHeaderSize && (Volatile.Read(ref session.Established) == 1 || session.AllWelcomed())) {
-                        MarkJoined(session); // the server only sends data to accepted clients
+                    if (count >= PeerProtocol.DataHeaderSize && (Volatile.Read(ref session.Established) == 1 || session.AllWelcomed()) &&
+                        MarkJoined(session)) { // the server only sends data to accepted clients
                         DeliverIncoming(session, buffer[offset + 1], buffer,
                                         offset + PeerProtocol.DataHeaderSize, count - PeerProtocol.DataHeaderSize);
                     }
                     break;
 
                 case PeerProtocol.MsgRelData:
-                    if (Volatile.Read(ref session.Established) == 0 && session.AllWelcomed()) {
-                        MarkJoined(session);
+                    if (Volatile.Read(ref session.Established) == 1 || (session.AllWelcomed() && MarkJoined(session))) {
+                        session.Reliable?.HandleRelData(buffer, offset, count);
                     }
-                    session.Reliable?.HandleRelData(buffer, offset, count);
                     break;
 
                 case PeerProtocol.MsgRelAck:
@@ -482,7 +497,7 @@ namespace NetSync.Peers {
             if (!_channels.TryGetValue(channel, out var channelConfig)) {
                 return; // unknown channel — config mismatch, drop
             }
-            if (count > _config.MaxMessageSize + ChannelTransform.MaxOverhead) {
+            if (count > _config.MaxMessageSize + (channelConfig.NeedsTransform ? ChannelTransform.MaxOverhead : 0)) {
                 _logger.Error($"Server sent a {count}-byte message, above MaxMessageSize ({_config.MaxMessageSize}); disconnecting");
                 CloseSession(session, DisconnectReason.Error, raiseEvent: true);
                 return;
@@ -634,9 +649,19 @@ namespace NetSync.Peers {
                 return;
             }
             session.Handover.Abort();
-            bool wasEstablished = Volatile.Read(ref session.Established) == 1;
-            if (ReferenceEquals(_session, session)) {
-                _session = null;
+            var policy = _config.Reconnect;
+            CancellationTokenSource? retry = null;
+            bool wasEstablished;
+            lock (_lifecycleLock) {
+                wasEstablished = Volatile.Read(ref session.Established) == 1;
+                if (ReferenceEquals(_session, session)) {
+                    _session = null;
+                    if (raiseEvent && policy != null && reason != DisconnectReason.Local && reason != DisconnectReason.Kicked) {
+                        // Reserve the retry before invoking Disconnected. The handler may cancel
+                        // it or start an entirely new connection, even in Immediate mode.
+                        retry = _reconnectCts = new CancellationTokenSource();
+                    }
+                }
             }
 
             try {
@@ -663,10 +688,8 @@ namespace NetSync.Peers {
 
             if (raiseEvent && wasEstablished) {
                 _dispatcher.Dispatch(() => Disconnected?.Invoke(reason));
-                var policy = _config.Reconnect;
-                var endpoint = _lastEndpoint;
-                if (policy != null && endpoint != null && reason != DisconnectReason.Local && reason != DisconnectReason.Kicked) {
-                    StartReconnecting(endpoint, policy);
+                if (retry != null && !retry.IsCancellationRequested) {
+                    _ = Task.Run(() => ReconnectLoopAsync(session.Endpoint, session.ConnectData, policy!, retry.Token));
                 }
             }
         }

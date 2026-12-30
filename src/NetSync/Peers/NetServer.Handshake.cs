@@ -77,7 +77,15 @@ namespace NetSync.Peers {
                             _ = SafeSendRawAsync(peer, PeerProtocol.EncodeReject(PeerProtocol.RejectEncryptionMismatch));
                             return;
                         }
-                        _connectionsByToken[hello.Token] = connection;
+                        lock (_lifecycle) {
+                            // A stopped or partially bound server cannot own a new session.
+                            if (_running != 1 || _startup != null || !_pendingPeers.ContainsKey(peer)) {
+                                ClearServerEphemeral(connection);
+                                connection.Crypto?.Dispose();
+                                return;
+                            }
+                            _connectionsByToken[hello.Token] = connection;
+                        }
                     }
                 }
             }
@@ -402,21 +410,41 @@ namespace NetSync.Peers {
                 decision = ConnectionDecision.Reject("server error while approving the connection");
             }
 
-            if (Volatile.Read(ref connection.Closed) == 1) {
-                return; // timed out or the client left while we were deciding
+            lock (_lifecycle) {
+                if (_running != 1 || connection.Closed == 1) {
+                    return; // shutdown, timeout or disconnect won the race
+                }
+                if (decision.IsAccepted) {
+                    connection.PublishingOpen = true;
+                    Volatile.Write(ref connection.Announced, 1);
+                    _connections[connection.Id] = connection;
+                }
+                else {
+                    ReleaseSlot(connection); // don't reserve capacity during the rejection flush
+                }
             }
             if (!decision.IsAccepted) {
                 RejectJoin(connection, type, decision.RejectReason ?? "rejected");
                 return;
             }
 
-            Volatile.Write(ref connection.JoinState, NetConnection.JoinAccepted);
-            Volatile.Write(ref connection.Announced, 1);
-            _connections[connection.Id] = connection;
-            // Opened is raised (or queued) before the client learns it's in, so nothing the
-            // client sends can be delivered ahead of it.
+            // Keep duplicate Joins pending until Opened has run or entered the event queue.
+            // An Immediate handler may synchronously disconnect the client or stop the server.
             _dispatcher.Dispatch(() => ConnectionOpened?.Invoke(connection));
-            await SafeSendAsync(connection, type, PeerProtocol.JoinAccept).ConfigureAwait(false);
+            DisconnectReason? closed;
+            lock (_lifecycle) {
+                connection.PublishingOpen = false;
+                closed = connection.DeferredClose;
+                if (_running == 1 && connection.Closed == 0) {
+                    Volatile.Write(ref connection.JoinState, NetConnection.JoinAccepted);
+                }
+            }
+            if (closed is { } reason) {
+                _dispatcher.Dispatch(() => ConnectionClosed?.Invoke(connection, reason));
+            }
+            else if (Volatile.Read(ref connection.JoinState) == NetConnection.JoinAccepted) {
+                await SafeSendAsync(connection, type, PeerProtocol.JoinAccept).ConfigureAwait(false);
+            }
         }
 
         /// <summary>
@@ -424,23 +452,26 @@ namespace NetSync.Peers {
         /// pass the limit check and then all open. Released when the connection closes.
         /// </summary>
         private bool TryTakeSlot(NetConnection connection) {
-            if (_config.MaxConnections <= 0) {
+            lock (_lifecycle) {
+                if (_running != 1 || connection.Closed == 1) {
+                    return false;
+                }
+                if (_config.MaxConnections > 0) {
+                    if (_slotsTaken >= _config.MaxConnections) {
+                        return false;
+                    }
+                    _slotsTaken++;
+                    connection.HoldsSlot = true;
+                }
                 return true;
             }
-            if (Interlocked.Increment(ref _slotsTaken) > _config.MaxConnections) {
-                Interlocked.Decrement(ref _slotsTaken);
-                return false;
-            }
-            Volatile.Write(ref connection.HoldsSlot, 1);
-            if (Volatile.Read(ref connection.Closed) == 1) {
-                ReleaseSlot(connection); // closed meanwhile: CloseConnection may have missed the slot
-            }
-            return true;
         }
 
+        // Caller holds _lifecycle.
         private void ReleaseSlot(NetConnection connection) {
-            if (Interlocked.Exchange(ref connection.HoldsSlot, 0) == 1) {
-                Interlocked.Decrement(ref _slotsTaken);
+            if (connection.HoldsSlot) {
+                connection.HoldsSlot = false;
+                _slotsTaken--;
             }
         }
 

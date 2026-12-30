@@ -49,9 +49,9 @@ flowchart LR
 |---|---|
 | Stream slot (TCP channels) | always through the relay (TCP can't be hole-punched reliably) |
 | Datagram slot (UDP channels) | direct after hole punching; through the relay when the NATs don't allow it (two symmetric NATs), or when the direct path goes quiet |
-| Everything | end-to-end encrypted and authenticated when a key exchange is set — the relay forwards envelopes it can't read |
+| Application messages | a key exchange authenticates the envelopes. Only channels configured with `encryption: true` hide their payloads from the relay. See [Security](Security.md) for peer authentication. |
 
-**All traffic direct:** configure only UDP channels (`ReliableOrdered` replaces TCP) and register only `room.Udp` — tested with 0 bytes through the relay.
+**Direct application data.** Configure only UDP channels (`ReliableOrdered` replaces TCP) and register only `room.Udp`. After a successful punch, UDP payloads bypass the relay. Room control and registration refreshes still use it. Setting `AllowDirect = false` on either side keeps UDP on the relay.
 
 **Relay restarts:** the host reclaims its room in the background (0.5 → 30 s backoff); clients reconnect through their own `ReconnectPolicy`.
 

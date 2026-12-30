@@ -368,12 +368,13 @@ namespace NetSync.Tests {
         }
 
         [Theory]
-        [InlineData(0, 20 * 1024 * 1024)] // TCP
-        [InlineData(2, 3 * 1024 * 1024)]  // reliable-ordered UDP, low priority
-        public async Task Stream_Transfers_Large_Data_Intact(byte channel, int size) {
+        [InlineData(0, 20 * 1024 * 1024, ChannelPriority.Low)]
+        [InlineData(0, 2 * 1024 * 1024 + 19, ChannelPriority.Normal)] // short final chunk and End follow all fragments
+        [InlineData(2, 3 * 1024 * 1024, ChannelPriority.Low)]
+        public async Task Stream_Transfers_Large_Data_Intact(byte channel, int size, ChannelPriority priority) {
             var config = new NetConfig { EventDelivery = EventDelivery.Immediate };
-            config.Channels[0] = new ChannelConfig(TransportType.Tcp, priority: ChannelPriority.Low);
-            config.Channels[2] = new ChannelConfig(TransportType.Udp, ReliabilityMode.ReliableOrdered, priority: ChannelPriority.Low);
+            config.Channels[0] = new ChannelConfig(TransportType.Tcp, priority: priority);
+            config.Channels[2] = new ChannelConfig(TransportType.Udp, ReliabilityMode.ReliableOrdered, priority: priority);
 
             var destination = new MemoryStream();
             var completed = new TaskCompletionSource<NetStreamInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -461,6 +462,64 @@ namespace NetSync.Tests {
             }
             Assert.Contains("writing the destination failed", failure);
             Assert.Equal(0, failing.ActiveStreams);
+        }
+
+        [Fact]
+        public async Task Stalled_Abort_Does_Not_Hide_A_Cancelled_File_Transfer() {
+            using var cancel = new CancellationTokenSource();
+            var blocked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var received = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var receiver = new NetStreamReceiver(_ => new MemoryStream());
+            async ValueTask Send(ReadOnlyMemory<byte> packet, CancellationToken ct) {
+                if (packet.Span[0] == NetStreams.KindAbort) {
+                    await blocked.Task.WaitAsync(ct);
+                    receiver.HandleMessage(packet);
+                    received.TrySetResult(true);
+                    return;
+                }
+                receiver.HandleMessage(packet);
+                cancel.Cancel();
+            }
+            try {
+                var transfer = NetStreams.SendAsync(Send, new MemoryStream(new byte[8]), "payload", 1024, cancel.Token);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => transfer.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Equal(1, receiver.ActiveStreams);
+            }
+            finally {
+                blocked.TrySetResult(true);
+            }
+            await received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(0, receiver.ActiveStreams);
+        }
+
+        [Fact]
+        public async Task Receiver_Reports_Open_And_Close_Errors_And_Releases_Other_Streams() {
+            var failures = new List<string>();
+            using var receiver = new NetStreamReceiver(info => info.Name == "denied"
+                ? throw new UnauthorizedAccessException()
+                : new FailingCloseStream());
+            receiver.StreamFailed += (info, _) => failures.Add(info.Name);
+            receiver.StreamCompleted += _ => Assert.Fail("failed destination reported as complete");
+            foreach (var message in await CaptureStreamAsync(1, "denied")) {
+                receiver.HandleMessage(message);
+            }
+            foreach (var message in await CaptureStreamAsync(1, "flush")) {
+                receiver.HandleMessage(message);
+            }
+            receiver.HandleMessage((await CaptureStreamAsync(1, "pending A"))[0]);
+            receiver.HandleMessage((await CaptureStreamAsync(1, "pending B"))[0]);
+            receiver.Dispose();
+            Assert.Equal(0, receiver.ActiveStreams);
+            Assert.Equal(new[] { "denied", "flush", "pending A", "pending B" }, failures.OrderBy(name => name));
+        }
+
+        private sealed class FailingCloseStream : MemoryStream {
+            protected override void Dispose(bool disposing) {
+                base.Dispose(disposing);
+                if (disposing) {
+                    throw new IOException("destination failed on close");
+                }
+            }
         }
 
         private sealed class FailingStream : Stream {

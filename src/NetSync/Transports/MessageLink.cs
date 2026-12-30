@@ -40,15 +40,7 @@ namespace NetSync.Transports {
         public void Start() => SendQueue.Start();
 
         public ValueTask SendAsync(ReadOnlyMemory<byte> prefix, ReadOnlyMemory<byte> payload, SendPriority priority, CancellationToken ct) {
-            if (priority == SendPriority.Critical) {
-                priority = SendPriority.High; // Critical is reserved for keepalive
-            }
-            if (prefix.Length + payload.Length >= PacketFragmenter.MaxUnfragmentedSize) {
-                return BulkSender.SendAsync(SendQueue, prefix, payload, PriorityMapping.ForFragments(priority), Metrics, lengthPrefixed: false, ct);
-            }
-            var message = PacketProtocol.RentUdpDataPacket(prefix.Span, payload.Span, out int length); // [Data][prefix][payload]
-            Metrics.IncrementPacketsSent();
-            return SendQueue.EnqueueOrWaitAsync(message, length, priority, ct); // a full queue slows the sender down
+            return BulkSender.SendAsync(SendQueue, prefix, payload, priority, Metrics, lengthPrefixed: false, ct);
         }
 
         public void SendPing() {

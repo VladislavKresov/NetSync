@@ -14,17 +14,42 @@ namespace NetSync.Peers {
     // Connecting: links, Hello/Welcome on every link (keys, suite, server identity),
     // UDP fallback, then Join — the connect data the server application vets.
     public sealed partial class NetClient {
-        private async Task ConnectCoreAsync(IPEndPoint endpoint, byte[] connectData, CancellationToken ct) {
-            if (Interlocked.Exchange(ref _connectInProgress, 1) == 1) {
-                throw new InvalidOperationException("Connect already in progress");
-            }
-            try {
+        // A manual attempt covers DNS and every address tried. Only its owner may
+        // publish a session, even if an old transport finishes after Disconnect.
+        private async Task StartConnectAsync(Func<CancellationToken, Task> connect, CancellationToken ct) {
+            var pending = new CancellationTokenSource();
+            CancellationTokenSource? retry;
+            lock (_lifecycleLock) {
+                if (_pendingConnect != null) {
+                    throw new InvalidOperationException("Connect already in progress");
+                }
                 if (_session != null) {
                     throw new InvalidOperationException("Already connected; call Disconnect() first");
                 }
+                retry = _reconnectCts;
+                _reconnectCts = null;
+                _pendingConnect = pending;
+            }
 
-                long deadline = NetTime.NowMs + _config.ConnectTimeoutMs;
-                var session = new Session { Token = GenerateToken(), Endpoint = endpoint, ConnectData = connectData };
+            try {
+                retry?.Cancel();
+                using var registration = ct.Register(() => pending.Cancel());
+                await connect(pending.Token).ConfigureAwait(false);
+            }
+            finally {
+                lock (_lifecycleLock) {
+                    if (ReferenceEquals(_pendingConnect, pending)) {
+                        _pendingConnect = null;
+                    }
+                }
+            }
+        }
+
+        private async Task ConnectCoreAsync(IPEndPoint endpoint, byte[] connectData, CancellationToken ct) {
+            ct.ThrowIfCancellationRequested();
+            long deadline = NetTime.NowMs + _config.ConnectTimeoutMs;
+            var session = new Session { Token = GenerateToken(), Endpoint = endpoint, ConnectData = connectData, ConnectToken = ct };
+            try {
                 var mode = _config.Encryption.Mode;
                 if (mode != KeyExchangeMode.None) {
                     session.OfferedSuites = CipherSuites.LocalMask;
@@ -84,58 +109,53 @@ namespace NetSync.Peers {
                     session.Reliable.Start();
                 }
 
-                try {
-                    // ConnectTimeoutMs covers everything, the links' own connects included.
-                    using (var budget = CancellationTokenSource.CreateLinkedTokenSource(ct)) {
-                        budget.CancelAfter(_config.ConnectTimeoutMs);
-                        foreach (var kvp in session.Links) {
-                            try {
-                                await kvp.Value.ConnectAsync(endpoint, budget.Token).ConfigureAwait(false);
-                            }
-                            catch (OperationCanceledException) when (!ct.IsCancellationRequested) {
-                                throw new TimeoutException($"Could not reach {endpoint} ({kvp.Key}) within {_config.ConnectTimeoutMs} ms");
-                            }
-                            catch (Exception ex) when (kvp.Key == TransportType.Udp && FallbackAllowed() && !(ex is OperationCanceledException)) {
-                                _logger.Warning($"UDP link failed to start ({ex.Message}); UDP channels will be carried over TCP");
-                                session.UdpUnavailable = true;
-                            }
+                // ConnectTimeoutMs covers everything, the links' own connects included.
+                using (var budget = CancellationTokenSource.CreateLinkedTokenSource(ct)) {
+                    budget.CancelAfter(_config.ConnectTimeoutMs);
+                    foreach (var kvp in session.Links) {
+                        try {
+                            await kvp.Value.ConnectAsync(endpoint, budget.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (!ct.IsCancellationRequested) {
+                            throw new TimeoutException($"Could not reach {endpoint} ({kvp.Key}) within {_config.ConnectTimeoutMs} ms");
+                        }
+                        catch (Exception ex) when (kvp.Key == TransportType.Udp && FallbackAllowed() && !(ex is OperationCanceledException)) {
+                            _logger.Warning($"UDP link failed to start ({ex.Message}); UDP channels will be carried over TCP");
+                            session.UdpUnavailable = true;
                         }
                     }
-
-                    // TCP opens the connection; UDP joins once TCP is welcomed (the server only
-                    // lets unspoofable links create connections). Without TCP, UDP goes alone.
-                    if (session.Links.ContainsKey(TransportType.Tcp)) {
-                        StartHelloLoop(session, TransportType.Tcp);
-                    }
-                    else {
-                        StartHelloLoop(session, TransportType.Udp);
-                    }
-
-                    if (CanFallback(session)) {
-                        await WaitForHandshakeWithFallbackAsync(session, deadline, ct).ConfigureAwait(false);
-                    }
-                    else {
-                        var allWelcomed = Task.WhenAll(GetHandshakeTasks(session));
-                        var finished = await Task.WhenAny(allWelcomed, Task.Delay(RemainingMs(deadline), ct)).ConfigureAwait(false);
-                        if (finished != allWelcomed) {
-                            ct.ThrowIfCancellationRequested();
-                            throw new TimeoutException($"NetSync handshake timed out after {_config.ConnectTimeoutMs} ms");
-                        }
-                        await allWelcomed.ConfigureAwait(false); // propagate Reject / link failures
-                    }
-
-                    await JoinAsync(session, deadline, ct).ConfigureAwait(false);
                 }
-                catch {
-                    CloseSession(session, DisconnectReason.Error, raiseEvent: false);
-                    // Swallow late handshake faults so they don't surface as unobserved.
-                    Task.WhenAll(GetHandshakeTasks(session)).ObserveFaults();
-                    session.Joined.Task.ObserveFaults();
-                    throw;
+
+                // TCP opens the connection; UDP joins once TCP is welcomed (the server only
+                // lets unspoofable links create connections). Without TCP, UDP goes alone.
+                if (session.Links.ContainsKey(TransportType.Tcp)) {
+                    StartHelloLoop(session, TransportType.Tcp);
                 }
+                else {
+                    StartHelloLoop(session, TransportType.Udp);
+                }
+
+                if (CanFallback(session)) {
+                    await WaitForHandshakeWithFallbackAsync(session, deadline, ct).ConfigureAwait(false);
+                }
+                else {
+                    var allWelcomed = Task.WhenAll(GetHandshakeTasks(session));
+                    var finished = await Task.WhenAny(allWelcomed, Task.Delay(RemainingMs(deadline), ct)).ConfigureAwait(false);
+                    if (finished != allWelcomed) {
+                        ct.ThrowIfCancellationRequested();
+                        throw new TimeoutException($"NetSync handshake timed out after {_config.ConnectTimeoutMs} ms");
+                    }
+                    await allWelcomed.ConfigureAwait(false); // propagate Reject / link failures
+                }
+
+                await JoinAsync(session, deadline, ct).ConfigureAwait(false);
             }
-            finally {
-                Volatile.Write(ref _connectInProgress, 0);
+            catch {
+                CloseSession(session, DisconnectReason.Error, raiseEvent: false);
+                // Swallow late handshake faults so they don't surface as unobserved.
+                Task.WhenAll(GetHandshakeTasks(session)).ObserveFaults();
+                session.Joined.Task.ObserveFaults();
+                throw;
             }
         }
 
@@ -457,18 +477,30 @@ namespace NetSync.Peers {
         }
 
         /// <summary>The server accepted us: the connection is open from here on.</summary>
-        private void MarkJoined(Session session) {
-            if (Volatile.Read(ref session.JoinedFlag) == 1 || Volatile.Read(ref session.Closed) == 1 ||
-                Interlocked.Exchange(ref session.JoinedFlag, 1) == 1) {
-                return;
+        private bool MarkJoined(Session session) {
+            if (Volatile.Read(ref session.Established) == 1) {
+                return Volatile.Read(ref session.Closed) == 0;
             }
-            Volatile.Write(ref session.Established, 1);
-            _session = session;
-            _lastEndpoint = session.Endpoint;
-            _lastConnectData = session.ConnectData;
+            lock (_lifecycleLock) {
+                if (Volatile.Read(ref session.Closed) == 1) {
+                    return false;
+                }
+                if (session.Established == 1) {
+                    return true; // the other link completed the join
+                }
+                var owner = _pendingConnect ?? _reconnectCts;
+                if (owner == null || owner.Token != session.ConnectToken || owner.IsCancellationRequested) {
+                    return false;
+                }
+                _pendingConnect = null;
+                _reconnectCts = null;
+                Volatile.Write(ref session.Established, 1);
+                _session = session;
+            }
             _dispatcher.Dispatch(() => Connected?.Invoke());
             session.Joined.TrySetResult(true);
             StartSessionServices(session);
+            return Volatile.Read(ref session.Closed) == 0;
         }
 
         private static long GenerateToken() {

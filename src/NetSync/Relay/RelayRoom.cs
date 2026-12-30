@@ -132,7 +132,7 @@ namespace NetSync.Relay {
             int delayMs = FirstReconnectDelayMs;
             while (true) {
                 await Task.Delay(delayMs).ConfigureAwait(false);
-                if (!InUse()) {
+                if (!IsCurrentRestore(restored.Task)) {
                     restored.TrySetCanceled();
                     return;
                 }
@@ -145,7 +145,14 @@ namespace NetSync.Relay {
                     logger.Warning($"Relay room '{RoomId}': relay still unreachable ({ex.Message}); next attempt in {delayMs} ms");
                     continue;
                 }
-                if (!InUse()) {
+                Action<RelayHostSession>? reattach;
+                bool current;
+                lock (_hostLock) {
+                    // A stopped room can already be in use again by a different session.
+                    current = ReferenceEquals(_hostSession, restored.Task);
+                    reattach = HostSessionRestored;
+                }
+                if (!current) {
                     session.Dispose();
                     restored.TrySetCanceled();
                     return;
@@ -153,20 +160,21 @@ namespace NetSync.Relay {
                 session.OnClosed(() => OnHostSessionLost(session, logger));
                 logger.Info($"Relay room '{RoomId}': back on the relay");
                 try {
-                    HostSessionRestored?.Invoke(session);
+                    reattach?.Invoke(session);
                 }
                 catch (Exception ex) {
                     logger.Error($"Relay room '{RoomId}': re-attaching a transport failed: {ex}");
                 }
-                session.StartReceiving();
+                // A close on the first read must see this session as the current one.
                 restored.TrySetResult(session);
+                session.StartReceiving();
                 return;
             }
         }
 
-        private bool InUse() {
+        private bool IsCurrentRestore(Task<RelayHostSession> expected) {
             lock (_hostLock) {
-                return _hostUsers > 0;
+                return ReferenceEquals(_hostSession, expected);
             }
         }
 

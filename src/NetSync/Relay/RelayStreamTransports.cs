@@ -364,11 +364,11 @@ namespace NetSync.Relay {
             if (!_peers.TryRemove(clientId, out var peer)) {
                 return;
             }
-            if (notifyRelay && _session != null) {
+            var session = _session;
+            if (notifyRelay && session != null) {
                 var id = new byte[4];
                 BinaryPrimitives.WriteUInt32BigEndian(id, clientId);
-                // Same priority as PeerData: the close must not overtake the peer's last frames.
-                _session.Connection.TrySend(RelayProtocol.PeerClose, id, ReadOnlySpan<byte>.Empty, SendPriority.Normal);
+                _ = session.Connection.SendPeerCloseAsync(id);
             }
             ((PeerState)peer.TransportState!).Link.Dispose();
             PeerDisconnected?.Invoke(peer, reason);

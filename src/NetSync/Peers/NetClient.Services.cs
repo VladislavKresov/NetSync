@@ -74,18 +74,6 @@ namespace NetSync.Peers {
             }
         }
 
-        private void StartReconnecting(IPEndPoint endpoint, ReconnectPolicy policy) {
-            var cts = new CancellationTokenSource();
-            var previous = Interlocked.Exchange(ref _reconnectCts, cts);
-            previous?.Cancel();
-            var connectData = _lastConnectData;
-            _ = Task.Run(() => ReconnectLoopAsync(endpoint, connectData, policy, cts.Token));
-        }
-
-        private void StopReconnecting() {
-            Interlocked.Exchange(ref _reconnectCts, null)?.Cancel();
-        }
-
         private async Task ReconnectLoopAsync(IPEndPoint endpoint, byte[] connectData, ReconnectPolicy policy, CancellationToken ct) {
             var random = new Random();
             for (int attempt = 1; policy.MaxAttempts <= 0 || attempt <= policy.MaxAttempts; attempt++) {

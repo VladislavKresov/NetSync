@@ -4,7 +4,7 @@ tags: [project]
 
 # Tests
 
-~260 tests, run against the net8.0 build (`tests/NetSync.Tests`) and, from the same sources, against the netstandard2.1 build (`tests/NetSync.Tests.NetStandard`, `CORE_NETSTANDARD` defined — proves compilation and `#if` paths; it runs on .NET, not Mono) — each on .NET 8 and .NET 10. CI runs them on Windows, Linux and macOS, plus a NativeAOT build of `samples/Echo` that runs `Echo selftest`.
+The same test sources exercise the net8.0 build (`tests/NetSync.Tests`) and the netstandard2.1 build (`tests/NetSync.Tests.NetStandard`, `CORE_NETSTANDARD` defined). Both run on .NET 8 and .NET 10. CI runs them on Windows, Linux and macOS, plus a NativeAOT build of `samples/Echo` that runs `Echo selftest`. Unity Mono and IL2CPP require separate runs. See the [release checklist](Roadmap.md).
 
 ```bash
 dotnet test NetSync.sln -c Release
@@ -20,9 +20,11 @@ dotnet test NetSync.sln -c Release
 | `ReliableEndpointTests`, `PeerReliabilityTests` | 25 % loss + duplicates, sequenced, dead link, 70 000-message wraparound; 1 MB through a 5 %-loss proxy |
 | `SecurityTests`, `HeaderSecurityTests` | ciphers, ECDH, compression bombs, downgrade, wrong PSK; envelope tamper/replay/cross-link, forged-ACK attack, link hijack |
 | `LimitsTests` | 2 GB frame header, pre-handshake limits, slow consumer, caps, MaxMessageSize both ways |
-| `TransportFactoryTests`, `WebSocketTests` | in-memory transport, UDP→TCP fallback, WebSocket (ws/wss, Origin allow-list, UDP-less clients) |
-| `RelayTests` | relay, cone NAT (direct) / symmetric NAT (relayed) simulators, end-to-end encryption, relay restart, UDP-only direct path |
-| `SessionServicesTests` | time sync, queries (no amplification, rate cap), discovery payload, simulator, path MTU |
+| `TransportFactoryTests`, `WebSocketTests` | in-memory transport, rollback of failed or cancelled listener startup, UDP→TCP fallback, WebSocket (ws/wss, Origin allow-list, UDP-less clients) |
+| `ClientLifetimeTests`, `KickDeliveryTests` | disconnect during approval, reconnect cancellation, graceful close with a stalled send, kick delivery under load |
+| `ServerLifetimeTests` | late approval after shutdown, capacity on rejection, ordering open and close callbacks, concurrent stop and reentrant disposal |
+| `RelayTests` | relay, cone and symmetric NAT simulators, encryption, relay restart, UDP registration ownership, direct path policy, close ordering |
+| `SessionServicesTests` | time sync, queries (no amplification, rate cap, response size), discovery payload, simulator, path MTU |
 | `TrafficTests` | congestion control on a 2 MB/s bottleneck, Low priority yielding, streams and receiver limits |
 | `ZeroAllocationTests` | per-message allocation budgets on every transport, relayed and direct, typed messages; send-buffer reuse |
 | `ScaleTests`, `UsabilityTests`, `SerializationTests`, `DiscoveryTests` | 1000 connections; messages, reconnect, dual stack; reader/writer and hostile lengths; discovery |

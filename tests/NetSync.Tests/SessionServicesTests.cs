@@ -58,6 +58,13 @@ namespace NetSync.Tests {
         // ------------------------------------------------------------ queries
 
         [Fact]
+        public async Task Query_Already_Cancelled_Takes_Precedence_Over_Timeout() {
+            var ct = new CancellationToken(canceled: true);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                NetQuery.QueryAsync(new IPEndPoint(IPAddress.Loopback, 1), default, timeoutMs: 0, attempts: 1, ct: ct));
+        }
+
+        [Fact]
         public async Task Query_Gets_An_Answer_Without_Connecting() {
             using var server = new NetServer(Config());
             server.QueryHandler = (endPoint, request) =>
@@ -85,6 +92,18 @@ namespace NetSync.Tests {
             await Assert.ThrowsAsync<TimeoutException>(() =>
                 NetQuery.QueryAsync(endPoint, ReadOnlyMemory<byte>.Empty, maxResponseSize: 16, timeoutMs: 200, attempts: 2));
             await server.StopAsync();
+        }
+
+        [Fact]
+        public async Task Query_Response_Limit_Applies_Even_When_The_Request_Is_Larger() {
+            using var server = new NetServer(Config());
+            server.QueryHandler = (_, _) => new byte[40];
+            var endpoint = new IPEndPoint(IPAddress.Loopback, await server.StartAsync(0));
+            var request = new byte[100];
+            var reply = await NetQuery.QueryAsync(endpoint, request, maxResponseSize: 40);
+            Assert.Equal(40, reply.Response.Length);
+            await Assert.ThrowsAsync<TimeoutException>(() =>
+                NetQuery.QueryAsync(endpoint, request, maxResponseSize: 16, timeoutMs: 200, attempts: 2));
         }
 
         [Fact]

@@ -76,6 +76,18 @@ namespace NetSync.Relay {
             }
         }
 
+        /// <summary>In either direction the close must follow queued PeerData, even if the queue is full.</summary>
+        public async Task SendPeerCloseAsync(byte[] id, CancellationToken ct = default) {
+            if (TrySend(RelayProtocol.PeerClose, id, ReadOnlySpan<byte>.Empty, SendPriority.Normal)) {
+                return;
+            }
+            try {
+                await SendAsync(RelayProtocol.PeerClose, id, ReadOnlySpan<byte>.Empty, SendPriority.Normal, ct).ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException) { } // the entire room is gone
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        }
+
         /// <summary>Reads exactly one frame (for handshakes). Returns false on close or a bad frame.</summary>
         public async Task<(bool Ok, byte Kind, byte[] Body)> ReadOneAsync(int maxBody, CancellationToken ct) {
             var header = new byte[RelayProtocol.FrameHeaderSize];

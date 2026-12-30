@@ -259,17 +259,7 @@ namespace NetSync.Transports.Tcp {
             if (peer.TransportState is not PeerState state) {
                 throw new ArgumentException("Peer does not belong to this transport", nameof(peer));
             }
-            if (priority == SendPriority.Critical) {
-                priority = SendPriority.High; // Critical is reserved for keepalive
-            }
-
-            int totalLength = prefix.Length + payload.Length;
-            if (totalLength >= PacketFragmenter.MaxUnfragmentedSize) {
-                return BulkSender.SendAsync(state.SendQueue, prefix, payload, PriorityMapping.ForFragments(priority), null, lengthPrefixed: true, ct);
-            }
-
-            var frame = PacketProtocol.RentTcpDataFrame(prefix.Span, payload.Span, out int length);
-            return state.SendQueue.EnqueueOrWaitAsync(frame, length, priority, ct); // a full queue slows the sender down
+            return BulkSender.SendAsync(state.SendQueue, prefix, payload, priority, null, lengthPrefixed: true, ct);
         }
 
         System.Threading.Tasks.Task IPeerFlushingServerTransport.FlushPeerAsync(TransportPeer peer, int timeoutMs) {

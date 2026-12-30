@@ -91,6 +91,9 @@ namespace NetSync.Peers {
             }
 
             byte flags = buffer[offset];
+            if ((flags & FlagCompressed) != 0 && !channel.Compression) {
+                return null;
+            }
             // The body: buffer[bodyOffset..bodyOffset+bodyCount), replaced by the plaintext once decrypted.
             byte[] body = buffer;
             int bodyOffset = offset + 1;
@@ -124,6 +127,14 @@ namespace NetSync.Peers {
                     Pooled.Return(decrypted);
                 }
                 return inflated;
+            }
+            // The wire allowance for flags and cipher padding is never application data.
+            if (bodyCount > maxMessageSize) {
+                if (decrypted != null) {
+                    Pooled.Return(decrypted);
+                }
+                logger.Warning($"Dropping packet: decoded size {bodyCount} exceeds MaxMessageSize ({maxMessageSize})");
+                return null;
             }
             length = bodyCount;
             return decrypted ?? Pooled.Copy(new ReadOnlySpan<byte>(body, bodyOffset, bodyCount));

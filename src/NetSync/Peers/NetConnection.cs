@@ -53,7 +53,11 @@ namespace NetSync.Peers {
         internal int Degraded; // client gave up on UDP: UDP channels ride the TCP link
         internal uint Features; // agreed in the handshake (PeerProtocol.Feature*)
         internal readonly UdpHandover Handover = new UdpHandover();
-        internal int HoldsSlot; // counts against NetConfig.MaxConnections
+        // Protected by the server's lifecycle lock. A close racing an Opened callback
+        // releases the slot immediately, but its event follows the callback.
+        internal bool HoldsSlot;
+        internal bool PublishingOpen;
+        internal DisconnectReason? DeferredClose;
 
         /// <summary>
         /// True when this client could not establish UDP and its UDP channels are carried

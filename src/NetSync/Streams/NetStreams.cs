@@ -99,7 +99,9 @@ namespace NetSync.Streams {
             finally {
                 ArrayPool<byte>.Shared.Return(buffer);
                 if (!completed) {
-                    await TrySendAbortAsync(send, id).ConfigureAwait(false);
+                    // A full queue must neither delay cancellation nor discard the abort.
+                    // Let the receiver release its destination once the queue drains.
+                    _ = TrySendAbortAsync(send, id);
                 }
             }
         }
@@ -184,7 +186,13 @@ namespace NetSync.Streams {
                         StreamRefused?.Invoke(info);
                         break;
                     }
-                    _active[id] = (info, _openDestination(info));
+                    try {
+                        _active[id] = (info, _openDestination(info));
+                    }
+                    catch (Exception ex) when (IsDestinationError(ex)) {
+                        StreamFailed?.Invoke(info, $"opening the destination failed: {ex.Message}");
+                        break;
+                    }
                     StreamStarted?.Invoke(info);
                     break;
                 }
@@ -200,7 +208,7 @@ namespace NetSync.Streams {
                         try {
                             entry.Destination.Write(span.Slice(NetStreams.ChunkHeaderSize, count));
                         }
-                        catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is NotSupportedException) {
+                        catch (Exception ex) when (IsDestinationError(ex)) {
                             Fail(id, $"writing the destination failed: {ex.Message}"); // e.g. disk full
                         }
                     }
@@ -215,13 +223,14 @@ namespace NetSync.Streams {
                         try {
                             finished.Destination.Flush();
                         }
-                        catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException) {
+                        catch (Exception ex) when (IsDestinationError(ex)) {
                             Fail(id, $"writing the destination failed: {ex.Message}");
                             break;
                         }
                         _active.Remove(id);
-                        if (DisposeDestinations) {
-                            finished.Destination.Dispose();
+                        if (CloseDestination(finished.Destination) is { } error) {
+                            StreamFailed?.Invoke(finished.Info, error);
+                            break;
                         }
                         StreamCompleted?.Invoke(finished.Info);
                     }
@@ -242,15 +251,29 @@ namespace NetSync.Streams {
             }
         }
 
+        private static bool IsDestinationError(Exception error) =>
+            error is IOException || error is ObjectDisposedException || error is NotSupportedException ||
+            error is UnauthorizedAccessException;
+
+        private string? CloseDestination(Stream destination) {
+            if (DisposeDestinations) {
+                try {
+                    destination.Dispose();
+                }
+                catch (Exception ex) when (IsDestinationError(ex)) {
+                    return $"closing the destination failed: {ex.Message}";
+                }
+            }
+            return null;
+        }
+
         private void Fail(uint id, string reason) {
             if (!_active.TryGetValue(id, out var entry)) {
                 return;
             }
             _active.Remove(id);
-            if (DisposeDestinations) {
-                entry.Destination.Dispose();
-            }
-            StreamFailed?.Invoke(entry.Info, reason);
+            var closeError = CloseDestination(entry.Destination);
+            StreamFailed?.Invoke(entry.Info, closeError == null ? reason : $"{reason}. {closeError}");
         }
 
         /// <summary>Closes destinations of unfinished streams (e.g. when the connection drops).</summary>

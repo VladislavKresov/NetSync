@@ -16,6 +16,32 @@ namespace NetSync.Tests {
     /// <summary>Stage 9: hostile-input limits, slow consumers, bounded queues.</summary>
     public class LimitsTests {
         [Fact]
+        public void Message_Limit_Must_Leave_Room_For_Headers() {
+            var config = MakeConfig();
+            config.MaxMessageSize = int.MaxValue;
+            Assert.Throws<InvalidOperationException>(() => new NetServer(config));
+            Assert.Throws<InvalidOperationException>(() => new NetClient(config));
+        }
+
+        [Fact]
+        public void Plain_Body_On_A_Compression_Channel_Respects_The_Decoded_Limit() {
+            var channel = new ChannelConfig(TransportType.Tcp, compression: true);
+            var encoded = new byte[1026]; // uncompressed flag + 1025 bytes
+            Assert.Null(ChannelTransform.Decode(channel, null, encoded, 0, encoded.Length, 1024, NullNetLogger.Instance, out _));
+        }
+
+        [Fact]
+        public void Concurrent_Producers_Share_One_Polled_Event_Budget() {
+            var dispatcher = new EventDispatcher(EventDelivery.Polled, NullNetLogger.Instance, maxPendingEvents: 1);
+            Action ignore = () => { };
+            for (int i = 0; i < 50; i++) {
+                Parallel.For(0, 32, _ => dispatcher.DispatchData(ignore));
+                Assert.Equal(1, dispatcher.Poll(int.MaxValue));
+            }
+            Assert.Equal(50 * 31, dispatcher.DroppedEvents);
+        }
+
+        [Fact]
         public async Task Huge_Tcp_Frame_Header_Drops_Peer_Without_Allocating() {
             using var server = new TcpServerTransport();
             var dropped = new TaskCompletionSource<DisconnectReason>(TaskCreationOptions.RunContinuationsAsynchronously);

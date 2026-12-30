@@ -32,7 +32,11 @@ listener.ServerDiscovered += found => Console.WriteLine($"{found.EndPoint}: {Enc
 listener.Start();
 ```
 
-Announced every 2 s from every active IPv4 interface — physical and virtual alike (Hamachi, Radmin VPN, ZeroTier, WireGuard) — to the interface's own subnet broadcast (e.g. `25.255.255.255` on Hamachi's /8, `26.255.255.255` on Radmin's) and to `255.255.255.255`. The subnet broadcast matters on Windows, which sends `255.255.255.255` out of one preferred interface only. `broadcaster.LocalAddresses.Add(…)` limits the interfaces (only the VPN, only the LAN); `broadcaster.ExtraTargets.Add(…)` adds destinations of your own (a known host's address). Falls back to an OS-chosen interface when the platform hides the interface list. [LanServerBroadcaster](../Code/Discovery/LanServerBroadcaster.md), [LanServerListener](../Code/Discovery/LanServerListener.md), [DiscoveryMessage](../Code/Discovery/DiscoveryMessage.md).
+By default the broadcaster announces every 2 s on every active IPv4 interface, including VPNs. It sends to each subnet broadcast and to `255.255.255.255`. Windows sends the latter through one preferred interface. If the platform hides its interfaces and no addresses are selected, the OS chooses the interface.
+
+`LocalAddresses` filters automatic broadcasts. For `ExtraTargets` the OS chooses the route independently, even when `LocalAddresses` is set. Configure both lists before starting. If updating a list while running, lock that list around the change, for example `lock (broadcaster.ExtraTargets) { broadcaster.ExtraTargets.Add(address); }`.
+
+[LanServerBroadcaster](../Code/Discovery/LanServerBroadcaster.md), [LanServerListener](../Code/Discovery/LanServerListener.md), [DiscoveryMessage](../Code/Discovery/DiscoveryMessage.md).
 
 ## Path MTU
 

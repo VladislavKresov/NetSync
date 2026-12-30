@@ -26,13 +26,5 @@ namespace NetSync.Transports {
                 _ => SendPriority.Normal
             };
         }
-
-        /// <summary>
-        /// Priority for the fragments of a large message: bulk never outranks small
-        /// real-time messages unless the channel is explicitly High.
-        /// </summary>
-        public static SendPriority ForFragments(SendPriority priority) {
-            return priority == SendPriority.High ? SendPriority.High : SendPriority.Low;
-        }
     }
 }

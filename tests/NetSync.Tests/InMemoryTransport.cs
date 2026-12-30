@@ -27,6 +27,8 @@ namespace NetSync.Tests {
 
         /// <summary>Attack-test hooks: every client→server packet (a wiretap), and every client transport created.</summary>
         public Action<byte[]>? ClientToServerTap;
+        public Func<CancellationToken, ValueTask>? ServerSendOverride;
+        public Func<CancellationToken, Task>? BeforeServerStart;
         /// <summary>A client→server packet the network just lost, with the client transport that sent it.</summary>
         public Action<InMemoryClientTransport, byte[]>? ClientToServerDropped;
         public readonly ConcurrentQueue<InMemoryClientTransport> Clients = new ConcurrentQueue<InMemoryClientTransport>();
@@ -194,10 +196,13 @@ namespace NetSync.Tests {
 
         public InMemoryServerTransport(InMemoryNetwork network) => _network = network;
 
-        public Task<int> StartAsync(int port, CancellationToken ct = default) {
+        public async Task<int> StartAsync(int port, CancellationToken ct = default) {
+            if (_network.BeforeServerStart is { } wait) {
+                await wait(ct);
+            }
             Port = _network.Register(this, port);
             Volatile.Write(ref _running, 1);
-            return Task.FromResult(Port);
+            return Port;
         }
 
         internal TransportPeer Accept(InMemoryClientTransport client) {
@@ -224,6 +229,9 @@ namespace NetSync.Tests {
         }
 
         public ValueTask SendAsync(TransportPeer peer, ReadOnlyMemory<byte> prefix, ReadOnlyMemory<byte> payload, CancellationToken ct = default) {
+            if (_network.ServerSendOverride is { } send) {
+                return send(ct);
+            }
             if (_clients.TryGetValue(peer, out var client) && !_network.ShouldDrop()) {
                 client.DeliverFromServer(InMemoryClientTransport.Concat(prefix, payload));
             }

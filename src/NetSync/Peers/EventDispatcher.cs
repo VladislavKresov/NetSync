@@ -71,6 +71,7 @@ namespace NetSync.Peers {
                 Run(raise);
                 return;
             }
+            Interlocked.Increment(ref _pending);
             Enqueue(new QueuedEvent { Lifecycle = raise });
         }
 
@@ -104,8 +105,14 @@ namespace NetSync.Peers {
         }
 
         private bool TryReserveDataSlot() {
-            if (Volatile.Read(ref _pending) < _maxPendingEvents) {
-                return true;
+            // Producers on distinct links can race for the same final slot.
+            int pending = Volatile.Read(ref _pending);
+            while (pending < _maxPendingEvents) {
+                int observed = Interlocked.CompareExchange(ref _pending, pending + 1, pending);
+                if (observed == pending) {
+                    return true;
+                }
+                pending = observed;
             }
             Interlocked.Increment(ref _dropped);
             if (Interlocked.Exchange(ref _overflowLogged, 1) == 0) {
@@ -116,7 +123,6 @@ namespace NetSync.Peers {
         }
 
         private void Enqueue(QueuedEvent item) {
-            Interlocked.Increment(ref _pending);
             lock (_queueLock) {
                 _queue!.Enqueue(item);
             }

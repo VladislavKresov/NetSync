@@ -62,6 +62,9 @@ namespace NetSync.Relay {
         }
 
         private readonly INetLogger _logger;
+        // A registration has two indexes (endpoint and room). Only updates need the lock:
+        // the forwarding path still reads the concurrent dictionaries directly.
+        private readonly object _registrationLock = new object();
         private readonly ConcurrentDictionary<string, Room> _rooms = new ConcurrentDictionary<string, Room>(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<IPEndPoint, Room> _roomsByHostUdp = new ConcurrentDictionary<IPEndPoint, Room>();
         private readonly ConcurrentDictionary<IPEndPoint, UdpClientRecord> _udpClients = new ConcurrentDictionary<IPEndPoint, UdpClientRecord>();
@@ -201,19 +204,27 @@ namespace NetSync.Relay {
         }
 
         private async Task ServeHostAsync(FramedConnection host, string roomId, IPEndPoint endPoint, CancellationToken ct) {
-            if (_rooms.Count >= MaxRooms) {
-                await RefuseAsync(host, "relay full").ConfigureAwait(false);
-                return;
+            Room? room = null;
+            bool full;
+            lock (_registrationLock) {
+                if (ct.IsCancellationRequested) {
+                    return;
+                }
+                full = _rooms.Count >= MaxRooms;
+                if (!full && !_rooms.ContainsKey(roomId)) {
+                    var secret = new byte[RelayProtocol.SecretSize];
+                    RandomNumberGenerator.Fill(secret);
+                    room = new Room(roomId, host, secret);
+                    _rooms[roomId] = room;
+                    // Queue the welcome before any client can enqueue PeerOpen.
+                    host.TrySend(RelayProtocol.HostWelcome, secret, ReadOnlySpan<byte>.Empty, SendPriority.High);
+                }
             }
-            var secret = new byte[RelayProtocol.SecretSize];
-            RandomNumberGenerator.Fill(secret);
-            var room = new Room(roomId, host, secret);
-            if (!_rooms.TryAdd(roomId, room)) {
-                await RefuseAsync(host, $"room '{roomId}' is taken").ConfigureAwait(false);
+            if (room == null) {
+                await RefuseAsync(host, full ? "relay full" : $"room '{roomId}' is taken").ConfigureAwait(false);
                 return;
             }
             _logger.Info($"Relay: {endPoint} hosts room '{roomId}'");
-            host.TrySend(RelayProtocol.HostWelcome, secret, ReadOnlySpan<byte>.Empty, SendPriority.High);
             try {
                 await host.RunReceiveLoopAsync((kind, buffer, offset, length) => {
                     switch (kind) {
@@ -238,37 +249,58 @@ namespace NetSync.Relay {
                 }, ct).ConfigureAwait(false);
             }
             finally {
-                _rooms.TryRemove(roomId, out _);
-                if (room.HostUdp != null) {
-                    _roomsByHostUdp.TryRemove(room.HostUdp, out _);
+                lock (_registrationLock) {
+                    if (_rooms.TryGetValue(roomId, out var current) && current == room) {
+                        _rooms.TryRemove(roomId, out _);
+                    }
+                    RemoveHostAddress(room);
+                    foreach (var record in room.UdpClients.Values) {
+                        if (_udpClients.TryGetValue(record.EndPoint, out var owner) && owner == record) {
+                            _udpClients.TryRemove(record.EndPoint, out _);
+                        }
+                    }
                 }
                 foreach (var client in room.StreamClients.Values) {
                     client.Dispose();
-                }
-                foreach (var record in room.UdpClients.Values) {
-                    _udpClients.TryRemove(record.EndPoint, out _);
                 }
                 _logger.Info($"Relay: room '{roomId}' closed");
             }
         }
 
         private async Task ServeStreamClientAsync(FramedConnection client, string roomId, IPEndPoint endPoint, CancellationToken ct) {
-            if (!_rooms.TryGetValue(roomId, out var room)) {
-                await RefuseAsync(client, $"no room '{roomId}'").ConfigureAwait(false);
+            Room? room;
+            uint id = 0;
+            bool full = false;
+            lock (_registrationLock) {
+                if (ct.IsCancellationRequested) {
+                    return;
+                }
+                // Reserve the slot before a concurrent join or room shutdown.
+                if (_rooms.TryGetValue(roomId, out room)) {
+                    if (room.StreamClients.Count >= MaxClientsPerRoom) {
+                        full = true;
+                        room = null;
+                    }
+                    else {
+                        id = room.NextClientId();
+                        room.StreamClients[id] = client;
+                    }
+                }
+            }
+            if (room == null) {
+                await RefuseAsync(client, full ? "room full" : $"no room '{roomId}'").ConfigureAwait(false);
                 return;
             }
-            if (room.StreamClients.Count >= MaxClientsPerRoom) {
-                await RefuseAsync(client, "room full").ConfigureAwait(false);
-                return;
-            }
-            uint id = room.NextClientId();
-            room.StreamClients[id] = client;
             var idBytes = new byte[4];
             BinaryPrimitives.WriteUInt32BigEndian(idBytes, id);
             var open = new byte[4 + RelayProtocol.EndPointSize(endPoint)];
             idBytes.CopyTo(open, 0);
             RelayProtocol.WriteEndPoint(open.AsSpan(4), endPoint);
-            room.Host.TrySend(RelayProtocol.PeerOpen, open, ReadOnlySpan<byte>.Empty, SendPriority.High);
+            if (!room.Host.TrySend(RelayProtocol.PeerOpen, open, ReadOnlySpan<byte>.Empty, SendPriority.High)) {
+                room.StreamClients.TryRemove(id, out _);
+                await RefuseAsync(client, "host busy").ConfigureAwait(false);
+                return;
+            }
             client.TrySend(RelayProtocol.ClientWelcome, ReadOnlySpan<byte>.Empty, ReadOnlySpan<byte>.Empty, SendPriority.High);
             try {
                 await client.RunReceiveLoopAsync((kind, buffer, offset, length) => {
@@ -288,7 +320,7 @@ namespace NetSync.Relay {
             }
             finally {
                 if (room.StreamClients.TryRemove(id, out _)) {
-                    room.Host.TrySend(RelayProtocol.PeerClose, idBytes, ReadOnlySpan<byte>.Empty, SendPriority.High);
+                    await room.Host.SendPeerCloseAsync(idBytes, ct).ConfigureAwait(false);
                 }
             }
         }
@@ -343,6 +375,35 @@ namespace NetSync.Relay {
             }
         }
 
+        private void RemoveHostAddress(Room room) {
+            if (room.HostUdp != null && _roomsByHostUdp.TryGetValue(room.HostUdp, out var owner) && owner == room) {
+                _roomsByHostUdp.TryRemove(room.HostUdp, out _);
+            }
+        }
+
+        private UdpClientRecord? RegisterClient(string roomId, IPEndPoint source, ReadOnlySpan<byte> nonce) {
+            lock (_registrationLock) {
+                if (!_rooms.TryGetValue(roomId, out var room) || room.HostUdp == null) {
+                    return null;
+                }
+                _udpClients.TryGetValue(source, out var previous);
+                if (previous != null && previous.Room == room && nonce.SequenceEqual(previous.Nonce)) {
+                    Volatile.Write(ref previous.LastSeenMs, NetTime.NowMs);
+                    return previous; // retry or keepalive: retain the id even in a full room
+                }
+                if (previous?.Room != room && room.UdpClients.Count >= MaxClientsPerRoom) {
+                    return null; // a rejected move must leave the previous registration intact
+                }
+                if (previous != null) {
+                    previous.Room.UdpClients.TryRemove(previous.Id, out _);
+                }
+                var record = new UdpClientRecord(room, room.NextClientId(), source, nonce.ToArray());
+                _udpClients[source] = record;
+                room.UdpClients[record.Id] = record;
+                return record;
+            }
+        }
+
         private void HandleDatagram(Socket socket, byte[] buffer, int received, IPEndPoint source) {
             var span = new ReadOnlySpan<byte>(buffer, 1, received - 1);
             switch (buffer[0]) {
@@ -351,17 +412,19 @@ namespace NetSync.Relay {
                         return;
                     }
                     span = span.Slice(1);
-                    if (!RelayProtocol.TryReadRoom(span, out var roomId, out int used) || span.Length < used + RelayProtocol.SecretSize ||
-                        !_rooms.TryGetValue(roomId, out var room) ||
-                        !Pipeline.Security.ConnectionCrypto.FixedTimeEquals(span.Slice(used, RelayProtocol.SecretSize), room.Secret)) {
-                        return; // only the TCP-registered host knows the secret
+                    if (!RelayProtocol.TryReadRoom(span, out var roomId, out int used) || span.Length < used + RelayProtocol.SecretSize) {
+                        return;
                     }
-                    if (room.HostUdp == null || !room.HostUdp.Equals(source)) {
-                        if (room.HostUdp != null) {
-                            _roomsByHostUdp.TryRemove(room.HostUdp, out _);
+                    lock (_registrationLock) {
+                        if (!_rooms.TryGetValue(roomId, out var room) ||
+                            !Pipeline.Security.ConnectionCrypto.FixedTimeEquals(span.Slice(used, RelayProtocol.SecretSize), room.Secret)) {
+                            return; // only the TCP-registered host knows the secret
                         }
-                        room.HostUdp = source;
-                        _roomsByHostUdp[source] = room;
+                        if (room.HostUdp == null || !room.HostUdp.Equals(source)) {
+                            RemoveHostAddress(room);
+                            room.HostUdp = source;
+                            _roomsByHostUdp[source] = room;
+                        }
                     }
                     Send(socket, new[] { RelayProtocol.HostRegistered }, source);
                     return;
@@ -372,35 +435,30 @@ namespace NetSync.Relay {
                         return;
                     }
                     span = span.Slice(1);
-                    if (!RelayProtocol.TryReadRoom(span, out var roomId, out int used) || span.Length < used + RelayProtocol.NonceSize ||
-                        !_rooms.TryGetValue(roomId, out var room) || room.HostUdp == null) {
-                        return; // unknown room, or its host's UDP side isn't up yet: the client retries
+                    if (!RelayProtocol.TryReadRoom(span, out var roomId, out int used) || span.Length < used + RelayProtocol.NonceSize) {
+                        return;
                     }
-                    var nonce = span.Slice(used, RelayProtocol.NonceSize).ToArray();
-                    if (!_udpClients.TryGetValue(source, out var record) || !record.Nonce.AsSpan().SequenceEqual(nonce) || record.Room != room) {
-                        if (room.UdpClients.Count >= MaxClientsPerRoom) {
-                            return;
-                        }
-                        record = new UdpClientRecord(room, room.NextClientId(), source, nonce);
-                        _udpClients[source] = record;
-                        room.UdpClients[record.Id] = record;
+                    var record = RegisterClient(roomId, source, span.Slice(used, RelayProtocol.NonceSize));
+                    if (record == null) {
+                        return;
                     }
-                    record.LastSeenMs = NetTime.NowMs;
+                    var hostAddress = record.Room.HostUdp!;
                     // Endpoints are advertised in plain form (an IPv4 peer must not see ::ffff:a.b.c.d).
-                    var hostUdp = AllowDirect ? DualStack.Normalize(room.HostUdp) : null;
+                    bool allowDirect = AllowDirect;
+                    var hostUdp = allowDirect ? DualStack.Normalize(hostAddress) : null;
                     var reply = new byte[1 + 4 + RelayProtocol.EndPointSize(hostUdp)];
                     reply[0] = RelayProtocol.ClientRegistered;
                     BinaryPrimitives.WriteUInt32BigEndian(reply.AsSpan(1), record.Id);
                     RelayProtocol.WriteEndPoint(reply.AsSpan(5), hostUdp);
                     Send(socket, reply, source);
 
-                    var clientEndPoint = DualStack.Normalize(source);
+                    var clientEndPoint = allowDirect ? DualStack.Normalize(source) : null;
                     var introduce = new byte[1 + 4 + RelayProtocol.NonceSize + RelayProtocol.EndPointSize(clientEndPoint)];
                     introduce[0] = RelayProtocol.Introduce;
                     BinaryPrimitives.WriteUInt32BigEndian(introduce.AsSpan(1), record.Id);
-                    nonce.CopyTo(introduce, 5);
+                    record.Nonce.CopyTo(introduce, 5);
                     RelayProtocol.WriteEndPoint(introduce.AsSpan(5 + RelayProtocol.NonceSize), clientEndPoint);
-                    Send(socket, introduce, room.HostUdp);
+                    Send(socket, introduce, hostAddress);
                     return;
                 }
 
@@ -418,7 +476,7 @@ namespace NetSync.Relay {
                              BinaryPrimitives.ReadUInt32BigEndian(span) == client.Id &&
                              span.Slice(4, RelayProtocol.NonceSize).SequenceEqual(client.Nonce)) {
                         // client → host: [clientId][nonce][message] becomes [clientId][message]
-                        client.LastSeenMs = NetTime.NowMs;
+                        Volatile.Write(ref client.LastSeenMs, NetTime.NowMs);
                         Interlocked.Add(ref _relayedUdpBytes, span.Length - 4 - RelayProtocol.NonceSize);
                         int messageLength = received - 1 - 4 - RelayProtocol.NonceSize;
                         Buffer.BlockCopy(buffer, 1 + 4 + RelayProtocol.NonceSize, buffer, 1 + 4, messageLength);
@@ -451,9 +509,11 @@ namespace NetSync.Relay {
                 while (!ct.IsCancellationRequested) {
                     await Task.Delay(5000, ct).ConfigureAwait(false);
                     long now = NetTime.NowMs;
-                    foreach (var kvp in _udpClients) {
-                        if (now - kvp.Value.LastSeenMs > 60_000 && _udpClients.TryRemove(kvp.Key, out var stale)) {
-                            stale.Room.UdpClients.TryRemove(stale.Id, out _);
+                    lock (_registrationLock) {
+                        foreach (var kvp in _udpClients) {
+                            if (now - Volatile.Read(ref kvp.Value.LastSeenMs) > 60_000 && _udpClients.TryRemove(kvp.Key, out var stale)) {
+                                stale.Room.UdpClients.TryRemove(stale.Id, out _);
+                            }
                         }
                     }
                     foreach (var room in _rooms.Values) {
@@ -487,9 +547,11 @@ namespace NetSync.Relay {
             foreach (var room in _rooms.Values) {
                 room.Host.Dispose();
             }
-            _rooms.Clear();
-            _roomsByHostUdp.Clear();
-            _udpClients.Clear();
+            lock (_registrationLock) {
+                _rooms.Clear();
+                _roomsByHostUdp.Clear();
+                _udpClients.Clear();
+            }
             Port = 0;
             cts.Dispose();
         }

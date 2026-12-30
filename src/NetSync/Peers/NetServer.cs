@@ -49,11 +49,15 @@ namespace NetSync.Peers {
         private CancellationTokenSource? _cts;
         private long _nextConnectionId;
         private int _slotsTaken; // MaxConnections accounting: open connections plus approvals in flight
-        private int _running;
+        private readonly object _lifecycle = new object();
+        private (CancellationTokenSource Cancel, TaskCompletionSource<bool> Done)? _startup;
+        private Task? _stopping;
+        private static readonly AsyncLocal<Task?> StopContext = new AsyncLocal<Task?>();
+        private int _running; // 0 stopped, 1 starting or running, 2 stopping
         private double _startedAtMs = NetTime.PreciseMs;
 
         public int Port { get; private set; }
-        public bool IsRunning => _running == 1;
+        public bool IsRunning => Volatile.Read(ref _running) == 1;
 
         /// <summary>
         /// The server's clock: milliseconds since <see cref="StartAsync(int, CancellationToken)"/>, monotonic. Clients see
@@ -124,15 +128,17 @@ namespace NetSync.Peers {
             if (factory == null) {
                 throw new ArgumentNullException(nameof(factory));
             }
-            if (IsRunning) {
-                throw new InvalidOperationException("Add listeners before StartAsync");
+            lock (_lifecycle) {
+                if (_running != 0) {
+                    throw new InvalidOperationException("Add listeners before StartAsync");
+                }
+                if (!_transportTypes.Contains(slot)) {
+                    throw new ArgumentException($"The channel table doesn't use the {slot} slot", nameof(slot));
+                }
+                var listener = new NetListener(slot, factory, port);
+                _extraListeners.Add(listener);
+                return listener;
             }
-            if (!_transportTypes.Contains(slot)) {
-                throw new ArgumentException($"The channel table doesn't use the {slot} slot", nameof(slot));
-            }
-            var listener = new NetListener(slot, factory, port);
-            _extraListeners.Add(listener);
-            return listener;
         }
 
         /// <summary>
@@ -140,7 +146,7 @@ namespace NetSync.Peers {
         /// Pass 0 to let the OS pick one port shared by all transports. Returns the bound port.
         /// Listeners added with <see cref="AddListener"/> start on their own ports.
         /// </summary>
-        public Task<int> StartAsync(int port, CancellationToken ct = default) => StartCoreAsync(port, ct);
+        public Task<int> StartAsync(int port, CancellationToken ct = default) => StartCoreAsync(_config.BindAddress, port, ct);
 
         /// <summary>
         /// Starts listening on one local <paramref name="address"/> only — <see cref="System.Net.IPAddress.Loopback"/>
@@ -148,8 +154,7 @@ namespace NetSync.Peers {
         /// (LAN, VPN). Otherwise as <see cref="StartAsync(int, CancellationToken)"/>. Returns the bound port.
         /// </summary>
         public Task<int> StartAsync(System.Net.IPAddress address, int port, CancellationToken ct = default) {
-            _settings.BindAddress = address ?? throw new ArgumentNullException(nameof(address));
-            return StartCoreAsync(port, ct);
+            return StartCoreAsync(address ?? throw new ArgumentNullException(nameof(address)), port, ct);
         }
 
         /// <summary>
@@ -159,12 +164,21 @@ namespace NetSync.Peers {
         internal static bool IsPortConflict(SocketException ex) =>
             ex.SocketErrorCode == SocketError.AddressAlreadyInUse || ex.SocketErrorCode == SocketError.AccessDenied;
 
-        private async Task<int> StartCoreAsync(int port, CancellationToken ct) {
-            if (Interlocked.Exchange(ref _running, 1) == 1) {
-                throw new InvalidOperationException("Server already running");
+        private async Task<int> StartCoreAsync(System.Net.IPAddress? address, int port, CancellationToken ct) {
+            using var startup = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_lifecycle) {
+                if (_running != 0) {
+                    throw new InvalidOperationException("Server already running or stopping");
+                }
+                _settings.BindAddress = address;
+                _startup = (startup, done);
+                Volatile.Write(ref _running, 1);
             }
-
+            ct = startup.Token;
+            bool started = false;
             try {
+                ct.ThrowIfCancellationRequested();
                 // One port number for every transport. With port 0 one of them lets the OS pick and
                 // the others follow — but a port free for TCP can be taken or reserved for UDP (Windows
                 // reserves whole UDP ranges for Hyper-V and similar). So the picking side alternates:
@@ -181,6 +195,7 @@ namespace NetSync.Peers {
                         for (int i = 0; i < _transports.Count; i++) {
                             var transport = _transports[reversed ? _transports.Count - 1 - i : i].Transport;
                             boundPort = await transport.StartAsync(boundPort, ct).ConfigureAwait(false);
+                            ct.ThrowIfCancellationRequested();
                         }
                         Port = boundPort;
                         break;
@@ -189,37 +204,42 @@ namespace NetSync.Peers {
                         // The port picked for one transport is taken for another: pick again.
                         await StopTransportsAsync().ConfigureAwait(false);
                     }
-                    catch {
-                        await StopTransportsAsync().ConfigureAwait(false);
-                        throw;
-                    }
                 }
 
-                try {
-                    foreach (var listener in _extraListeners) {
-                        var factory = _config.Simulation == null
-                            ? listener.Factory
-                            : new Transports.Simulation.SimulatedTransportFactory(listener.Factory, _config.Simulation, listener.Slot == TransportType.Udp);
-                        var transport = CreateServerTransport(listener.Slot, factory);
-                        _transports.Add((listener.Slot, transport));
-                        listener.Port = await transport.StartAsync(listener.RequestedPort, ct).ConfigureAwait(false);
-                    }
-                }
-                catch {
-                    await StopTransportsAsync().ConfigureAwait(false);
-                    throw;
+                foreach (var listener in _extraListeners) {
+                    var factory = _config.Simulation == null
+                        ? listener.Factory
+                        : new Transports.Simulation.SimulatedTransportFactory(listener.Factory, _config.Simulation, listener.Slot == TransportType.Udp);
+                    var transport = CreateServerTransport(listener.Slot, factory);
+                    _transports.Add((listener.Slot, transport));
+                    listener.Port = await transport.StartAsync(listener.RequestedPort, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
                 }
 
                 _startedAtMs = NetTime.PreciseMs;
                 _cts = new CancellationTokenSource();
-                _ = Task.Run(() => MaintenanceLoopAsync(_cts.Token));
+                var lifetime = _cts.Token;
+                _ = Task.Run(() => MaintenanceLoopAsync(lifetime));
+                started = true;
                 _logger.Info($"NetServer listening on port {Port} ({string.Join("+", _transportTypes)})" +
                              (_extraListeners.Count > 0 ? $", plus {string.Join(", ", _extraListeners)}" : ""));
                 return Port;
             }
-            catch {
-                Volatile.Write(ref _running, 0);
-                throw;
+            finally {
+                if (!started) {
+                    await StopTransportsAsync().ConfigureAwait(false);
+                    ResetListenerState();
+                }
+                lock (_lifecycle) {
+                    _startup = null;
+                    if (!started) {
+                        _pendingPeers.Clear();
+                        if (_running == 1) {
+                            Volatile.Write(ref _running, 0);
+                        }
+                    }
+                }
+                done.TrySetResult(true);
             }
         }
 
@@ -270,7 +290,11 @@ namespace NetSync.Peers {
         private void OnPeerConnected(TransportType type, TransportPeer peer) {
             // Not a NetSync connection yet — only a transport link. It has until the
             // deadline to say Hello, then the maintenance loop evicts it.
-            _pendingPeers[peer] = (type, NetTime.NowMs + _config.ConnectTimeoutMs);
+            lock (_lifecycle) {
+                if (_running == 1) {
+                    _pendingPeers[peer] = (type, NetTime.NowMs + _config.ConnectTimeoutMs);
+                }
+            }
         }
 
         private void OnPeerDisconnected(TransportPeer peer, DisconnectReason reason) {
@@ -446,7 +470,7 @@ namespace NetSync.Peers {
             if (!_channels.TryGetValue(channel, out var channelConfig)) {
                 return; // unknown channel — config mismatch, drop
             }
-            if (count > _config.MaxMessageSize + ChannelTransform.MaxOverhead) {
+            if (count > _config.MaxMessageSize + (channelConfig.NeedsTransform ? ChannelTransform.MaxOverhead : 0)) {
                 _logger.Warning($"{connection} sent a {count}-byte message, above MaxMessageSize ({_config.MaxMessageSize}); disconnecting");
                 CloseConnection(connection, DisconnectReason.Error, notifyLinks: true);
                 return;
@@ -555,8 +579,8 @@ namespace NetSync.Peers {
         /// </summary>
         private ValueTask SendAfterUdpHandover(NetConnection connection, byte channel, ChannelConfig channelConfig, ReadOnlyMemory<byte> data, CancellationToken ct) {
             var priority = PriorityMapping.ToSendPriority(channelConfig.Priority);
-            return connection.Handover.SendAfterSwitchAsync(data,
-                payload => SendToLinkAsync(connection, TransportType.Tcp, PeerProtocol.DataPrefix(channel), payload, priority, ct));
+            return connection.Handover.SendAfterSwitchAsync(channel, data,
+                payload => SendToLinkAsync(connection, TransportType.Tcp, PeerProtocol.DataPrefix(channel), payload, priority, ct), ct);
         }
 
         /// <summary>
@@ -631,23 +655,35 @@ namespace NetSync.Peers {
 
         internal async Task KickAsync(NetConnection connection, bool kicked) {
             byte reason = kicked ? PeerProtocol.ByeKicked : PeerProtocol.ByeGraceful;
+            // Start every link before waiting. A blocked TCP queue must not suppress the UDP notice.
+            long deadline = NetTime.NowMs + Math.Max(0, _config.CloseFlushTimeoutMs);
+            int RemainingMs() => (int)Math.Max(0, deadline - NetTime.NowMs);
+            using var budget = new CancellationTokenSource();
+            var notices = new List<Task>();
             foreach (var kvp in connection.Links) {
+                notices.Add(SendByeAsync(kvp.Key, kvp.Value));
+            }
+            var all = Task.WhenAll(notices);
+            if (!all.IsCompleted) {
+                await Task.WhenAny(all, Task.Delay(RemainingMs(), budget.Token)).ConfigureAwait(false);
+                budget.Cancel();
+            }
+            all.ObserveFaults();
+            CloseConnection(connection, DisconnectReason.Local, notifyLinks: true);
+
+            async Task SendByeAsync(TransportType slot, TransportPeer peer) {
                 try {
-                    await SendToLinkAsync(connection, kvp.Key, ReadOnlyMemory<byte>.Empty, PeerProtocol.EncodeBye(reason),
-                                          Sending.SendPriority.High, CancellationToken.None).ConfigureAwait(false);
+                    await SendToLinkAsync(connection, slot, ReadOnlyMemory<byte>.Empty, PeerProtocol.EncodeBye(reason),
+                                          Sending.SendPriority.High, budget.Token).ConfigureAwait(false);
+                    // Closing a link discards its queue. Flush within the same deadline.
+                    if (peer.Owner is IPeerFlushingServerTransport flushing) {
+                        await flushing.FlushPeerAsync(peer, RemainingMs()).ConfigureAwait(false);
+                    }
                 }
                 catch (Exception ex) {
                     _logger.Debug($"Bye to {connection} failed: {ex.Message}");
                 }
             }
-            // The Bye is only queued so far, and closing a link discards its queue. Bounded:
-            // a client that stopped reading can't hold the kick up.
-            foreach (var kvp in connection.Links) {
-                if (kvp.Value.Owner is IPeerFlushingServerTransport flushing) {
-                    await flushing.FlushPeerAsync(kvp.Value, Math.Max(0, _config.CloseFlushTimeoutMs)).ConfigureAwait(false);
-                }
-            }
-            CloseConnection(connection, DisconnectReason.Local, notifyLinks: true);
         }
 
         private async Task SafeSendRawAsync(TransportPeer peer, byte[] packet) {
@@ -661,14 +697,17 @@ namespace NetSync.Peers {
             }
         }
 
-        private void CloseConnection(NetConnection connection, DisconnectReason reason, bool notifyLinks) {
-            if (Interlocked.Exchange(ref connection.Closed, 1) == 1) {
-                return;
+        private void CloseConnection(NetConnection connection, DisconnectReason reason, bool notifyLinks, bool pendingOnly = false) {
+            lock (_lifecycle) {
+                if (connection.Closed == 1 || (pendingOnly && connection.Announced == 1)) {
+                    return;
+                }
+                Volatile.Write(ref connection.Closed, 1);
+                _connectionsByToken.TryRemove(connection.Token, out _);
+                _connections.TryRemove(connection.Id, out _);
+                ReleaseSlot(connection);
             }
             connection.Handover.Abort();
-            _connectionsByToken.TryRemove(connection.Token, out _);
-            _connections.TryRemove(connection.Id, out _);
-            ReleaseSlot(connection);
             connection.Reliable?.Dispose();
             connection.Crypto?.Dispose();
             foreach (var security in connection.Security) {
@@ -683,6 +722,12 @@ namespace NetSync.Peers {
             }
 
             if (Volatile.Read(ref connection.Announced) == 1) {
+                lock (_lifecycle) {
+                    if (connection.PublishingOpen) {
+                        connection.DeferredClose = reason;
+                        return;
+                    }
+                }
                 _dispatcher.Dispatch(() => ConnectionClosed?.Invoke(connection, reason));
             }
         }
@@ -704,7 +749,7 @@ namespace NetSync.Peers {
                         if (Volatile.Read(ref connection.Announced) == 0 &&
                             now - connection.CreatedAtMs > _config.ConnectTimeoutMs) {
                             _logger.Debug($"Closing {connection}: handshake/join incomplete within timeout");
-                            CloseConnection(connection, DisconnectReason.Timeout, notifyLinks: true);
+                            CloseConnection(connection, DisconnectReason.Timeout, notifyLinks: true, pendingOnly: true);
                         }
                     }
 
@@ -717,10 +762,57 @@ namespace NetSync.Peers {
         /// <summary>Drains queued events (Polled mode). Returns the number of events handled.</summary>
         public int PollEvents(int maxEvents = int.MaxValue) => _dispatcher.Poll(maxEvents);
 
-        public async Task StopAsync() {
-            if (Interlocked.Exchange(ref _running, 0) == 0) {
-                return;
+        public Task StopAsync() {
+            (CancellationTokenSource Cancel, TaskCompletionSource<bool> Done)? startup;
+            TaskCompletionSource<bool> stopped;
+            lock (_lifecycle) {
+                if (_stopping != null) {
+                    // A synchronous Dispose from a shutdown callback must not wait on itself.
+                    return ReferenceEquals(StopContext.Value, _stopping) ? Task.CompletedTask : _stopping;
+                }
+                if (_running == 0) {
+                    return Task.CompletedTask;
+                }
+                stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _stopping = stopped.Task;
+                Volatile.Write(ref _running, 2);
+                startup = _startup;
             }
+            _ = CompleteStopAsync(startup, stopped);
+            return stopped.Task;
+        }
+
+        private async Task CompleteStopAsync((CancellationTokenSource Cancel, TaskCompletionSource<bool> Done)? startup,
+                                             TaskCompletionSource<bool> stopped) {
+            StopContext.Value = stopped.Task;
+            Exception? error = null;
+            try {
+                // Startup owns the listener list until its last bind or rollback finishes.
+                if (startup is { } pending) {
+                    try {
+                        pending.Cancel.Cancel();
+                    }
+                    catch (ObjectDisposedException) { } // startup finished first
+                    await pending.Done.Task.ConfigureAwait(false);
+                }
+                await StopCoreAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex) {
+                error = ex;
+            }
+            lock (_lifecycle) {
+                _stopping = null;
+                Volatile.Write(ref _running, 0);
+                if (error == null) {
+                    stopped.SetResult(true);
+                }
+                else {
+                    stopped.SetException(error);
+                }
+            }
+        }
+
+        private async Task StopCoreAsync() {
             _cts?.Cancel();
 
             var byes = new List<Task>(); // together: one stalled client must not delay the rest
@@ -736,13 +828,17 @@ namespace NetSync.Peers {
             _pendingPeers.Clear();
             _connectionsByToken.Clear();
             _connections.Clear();
+            ResetListenerState();
+            _cts?.Dispose();
+            _cts = null;
+        }
+
+        private void ResetListenerState() {
             _transports.Clear();
             foreach (var listener in _extraListeners) {
                 listener.Port = 0;
             }
             Port = 0;
-            _cts?.Dispose();
-            _cts = null;
         }
 
         private async Task StopTransportsAsync() {

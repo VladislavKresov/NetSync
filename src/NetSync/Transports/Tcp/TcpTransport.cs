@@ -12,7 +12,7 @@ using NetSync.Sending;
 namespace NetSync.Transports.Tcp {
     /// <summary>
     /// Client-side TCP transport. Frames packets, keeps the link alive with ping/pong,
-    /// fragments large payloads so bulk data never blocks small real-time packets.
+    /// fragments large payloads so higher-priority channels can interleave their data.
     ///
     /// Hot paths are allocation-free: frames are built in pooled buffers, coalesced into
     /// batched socket writes, and received through one pooled buffer that yields many
@@ -137,25 +137,8 @@ namespace NetSync.Transports.Tcp {
 
         public ValueTask SendAsync(ReadOnlyMemory<byte> prefix, ReadOnlyMemory<byte> payload, SendPriority priority, CancellationToken ct = default) {
             var connection = _connection ?? throw new InvalidOperationException("Not connected");
-            if (priority == SendPriority.Critical) {
-                priority = SendPriority.High; // Critical is reserved for keepalive
-            }
-            int totalLength = prefix.Length + payload.Length;
-
-            if (totalLength >= PacketFragmenter.MaxUnfragmentedSize) {
-                return BulkSender.SendAsync(connection.SendQueue, prefix, payload, PriorityMapping.ForFragments(priority),
-                                            connection.Metrics, lengthPrefixed: true, ct);
-            }
-
-            var frame = PacketProtocol.RentTcpDataFrame(prefix.Span, payload.Span, out int length);
-            var queued = connection.SendQueue.EnqueueOrWaitAsync(frame, length, priority, ct); // a full queue slows the sender down
-            if (!queued.IsCompletedSuccessfully) {
-                connection.Metrics.IncrementPacketsSent();
-                return queued;
-            }
-            connection.Metrics.IncrementPacketsSent();
-            connection.Metrics.UpdateSendQueueSize(connection.SendQueue.Count);
-            return default;
+            return BulkSender.SendAsync(connection.SendQueue, prefix, payload, priority,
+                                        connection.Metrics, lengthPrefixed: true, ct);
         }
 
         private async Task ReceiveLoopAsync(Connection connection) {

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using NetSync.Peers;
@@ -15,7 +16,7 @@ namespace NetSync.Tests {
 
             int sent = 0;
             var buffer = new byte[] { 7 };
-            var pending = handover.SendAfterSwitchAsync(buffer, data => {
+            var pending = handover.SendAfterSwitchAsync(1, buffer, data => {
                 Assert.Equal(7, data.Span[0]); // a copy: the caller's buffer was changed meanwhile
                 sent++;
                 return default;
@@ -26,6 +27,62 @@ namespace NetSync.Tests {
 
             Assert.True(await handover.FinishAsync(reliable: null, timeoutMs: 1000, CancellationToken.None));
             await pending;
+            Assert.Equal(1, sent);
+        }
+
+        [Fact]
+        public async Task Switch_And_Subsequent_Sends_Preserve_Fifo_Independently_Per_Channel() {
+            var handover = new UdpHandover();
+            Assert.True(handover.TryBegin());
+            var firstStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var writable = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sent = new List<byte>();
+            ValueTask Send(ReadOnlyMemory<byte> data) {
+                byte value = data.Span[0];
+                sent.Add(value);
+                if (value == 1) {
+                    firstStarted.SetResult(true);
+                    return new ValueTask(writable.Task);
+                }
+                return default;
+            }
+
+            var first = handover.SendAfterSwitchAsync(1, new byte[] { 1 }, Send);
+            var second = handover.SendAfterSwitchAsync(1, new byte[] { 2 }, Send);
+            Assert.True(await handover.FinishAsync(null, 1000, CancellationToken.None));
+            await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var buffer = new byte[] { 3 };
+            var third = handover.SendAfterSwitchAsync(1, buffer, Send);
+            buffer[0] = 99;
+            await handover.SendAfterSwitchAsync(2, new byte[] { 4 }, Send).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(second.IsCompleted);
+            Assert.False(third.IsCompleted);
+            writable.SetResult(true);
+            await first;
+            await second;
+            await third;
+            Assert.Equal(new byte[] { 1, 4, 2, 3 }, sent);
+        }
+
+        [Fact]
+        public async Task Cancellation_Withdraws_A_Waiter_Without_Releasing_Its_Successor() {
+            var handover = new UdpHandover();
+            Assert.True(handover.TryBegin());
+            using var cancel = new CancellationTokenSource();
+            int sent = 0;
+            ValueTask Send(ReadOnlyMemory<byte> data) {
+                sent++;
+                return default;
+            }
+
+            var cancelled = handover.SendAfterSwitchAsync(1, new byte[] { 1 }, Send, cancel.Token).AsTask();
+            var next = handover.SendAfterSwitchAsync(1, new byte[] { 2 }, Send);
+            cancel.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.False(next.IsCompleted);
+            Assert.Equal(0, sent);
+            Assert.True(await handover.FinishAsync(null, 1000, CancellationToken.None));
+            await next;
             Assert.Equal(1, sent);
         }
 
@@ -47,7 +104,7 @@ namespace NetSync.Tests {
         public async Task Closing_Fails_The_Waiting_Sends() {
             var handover = new UdpHandover();
             Assert.True(handover.TryBegin());
-            var pending = handover.SendAfterSwitchAsync(new byte[] { 1 }, _ => default);
+            var pending = handover.SendAfterSwitchAsync(1, new byte[] { 1 }, _ => default);
             handover.Abort();
             await Assert.ThrowsAsync<InvalidOperationException>(async () => await pending);
         }
